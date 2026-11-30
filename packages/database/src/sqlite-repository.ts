@@ -631,15 +631,36 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
   }
 
   archiveTask(taskId: string): boolean {
-    const now = nowIso();
-    const res = this.db
-      .prepare(
-        `UPDATE reimbursement_task
-         SET archived_at = COALESCE(archived_at, ?), updated_at = ?
-         WHERE id = ?`
-      )
-      .run(now, now, taskId);
-    return Number(res.changes) > 0;
+    return this.withTransaction(() => {
+      const existing = this.getTask(taskId);
+      if (!existing) return false;
+      const now = nowIso();
+      // 同步将个人发票池中关联该任务的票据固化为已使用状态，防止归档后被重复选票
+      this.db
+        .prepare(
+          `UPDATE invoice_pool_asset
+           SET used_task_id = COALESCE(used_task_id, ?),
+               used_task_status = COALESCE(used_task_status, ?),
+               used_approval_status = COALESCE(used_approval_status, ?),
+               updated_at = ?
+           WHERE linked_task_id = ?`
+        )
+        .run(
+          existing.id,
+          existing.status,
+          existing.approvalStatus,
+          now,
+          existing.id
+        );
+      const res = this.db
+        .prepare(
+          `UPDATE reimbursement_task
+           SET archived_at = COALESCE(archived_at, ?), updated_at = ?
+           WHERE id = ?`
+        )
+        .run(now, now, taskId);
+      return Number(res.changes) > 0;
+    });
   }
 
   deleteTask(taskId: string): boolean {

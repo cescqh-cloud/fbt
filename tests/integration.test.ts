@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createApp, type AppRuntime } from '../apps/api-server/src/app.js';
+import { deriveSessionSecret, signSessionToken } from '../apps/api-server/src/auth.js';
 import {
   buildMockSamplePdfBuffer,
   MOCK_INVOICE_SAMPLES,
@@ -957,14 +958,36 @@ describe('集团 AI 智能报销助手 M0 + M1 全链路集成测试 (T01 - T16)
     }) as typeof fetch;
 
     try {
+      const sbSessionSecret = 'sandbox-integration-session-secret-01';
       const { runtime } = await bootApp({
         appEnv: 'sandbox',
+        sessionSecret: sbSessionSecret,
         fenbeitongBaseUrl: 'https://openapi-fat2.fenbeijinfu.com',
         fenbeitongAppId: 'test-app-id',
         fenbeitongAppKey: 'test-app-key',
         fenbeitongExpenseOnlyMode: true,
         fenbeitongApprovalFlowAuthorized: false,
       });
+      const sbSecretHash = deriveSessionSecret([sbSessionSecret]);
+      const sbAdminCookie = `ai_reimb_session=${signSessionToken(
+        {
+          authType: 'password',
+          username: 'admin',
+          isAdmin: true,
+          exp: Math.floor(Date.now() / 1000) + 600,
+        },
+        sbSecretHash
+      )}`;
+      const sbEmpCookie = `ai_reimb_session=${signSessionToken(
+        {
+          authType: 'dingtalk',
+          employeeId: 'THIRD-EMP-001',
+          dingtalkUserId: 'dt-third-emp-001',
+          isAdmin: false,
+          exp: Math.floor(Date.now() / 1000) + 600,
+        },
+        sbSecretHash
+      )}`;
 
       // 1. 检查能力报告：requiresSeparateReimbursement=false，且禁用自动生成报销单
       const healthRes = await runtime.app.inject({ method: 'GET', url: '/api/health' });
@@ -1003,10 +1026,11 @@ describe('集团 AI 智能报销助手 M0 + M1 全链路集成测试 (T01 - T16)
         },
       ]);
 
-      // 3. 通过手机号只读查询员工并同步到本地
+      // 3. 通过手机号只读查询员工并同步到本地（M1.5.1：需授权管理员会话）
       const lookupRes = await runtime.app.inject({
         method: 'POST',
         url: '/api/fenbeitong/lookup-employee',
+        headers: { cookie: sbAdminCookie },
         payload: { phone: '13912345678' },
       });
       expect(lookupRes.statusCode).toBe(200);
@@ -1024,11 +1048,11 @@ describe('集团 AI 智能报销助手 M0 + M1 全链路集成测试 (T01 - T16)
         environment: 'sandbox',
       };
 
-      // 4. 生成官方免登链接，验证 PC/H5 URL 且审计日志严禁包含明文 JWT
+      // 4. 生成官方免登链接，验证 PC/H5 URL 且审计日志严禁包含明文 JWT（M1.5.1：需本人员工会话）
       const ssoRes = await runtime.app.inject({
         method: 'POST',
         url: '/api/fenbeitong/login-link',
-        headers: { 'x-employee-id': sandboxActor.employeeId },
+        headers: { cookie: sbEmpCookie },
         payload: {},
       });
       expect(ssoRes.statusCode).toBe(200);
@@ -1118,11 +1142,11 @@ describe('集团 AI 智能报销助手 M0 + M1 全链路集成测试 (T01 - T16)
       }>;
       expect(attrs[0]?.details[0]?.id).toBe('FBT-DEPT-NO-THIRD-ID');
 
-      // 6. 一键调用 id=144 删除刚刚创建的待报销试单
+      // 6. 一键调用 id=144 删除刚刚创建的待报销试单（M1.5.1：需本人员工会话）
       const delRes = await runtime.app.inject({
         method: 'POST',
         url: `/api/tasks/${created.task.id}/delete-external-expense`,
-        headers: { 'x-employee-id': sandboxActor.employeeId },
+        headers: { cookie: sbEmpCookie },
       });
       expect(delRes.statusCode).toBe(200);
       const delBody = delRes.json();
@@ -1992,14 +2016,26 @@ describe('集团 AI 智能报销助手 M0 + M1 全链路集成测试 (T01 - T16)
     }) as typeof fetch;
 
     try {
+      const wizSessionSecret = 'sandbox-wizard-session-secret-02';
       const { runtime } = await bootApp({
         appEnv: 'sandbox',
+        sessionSecret: wizSessionSecret,
         fenbeitongBaseUrl: 'https://openapi-fat2.fenbeijinfu.com',
         fenbeitongAppId: 'id-wiz',
         fenbeitongAppKey: 'key-wiz',
         fenbeitongExpenseOnlyMode: true,
         publicFileBaseUrl: 'https://reimb.example.com',
       });
+      const wizEmpCookie = `ai_reimb_session=${signSessionToken(
+        {
+          authType: 'dingtalk',
+          employeeId: '22612468691004131',
+          dingtalkUserId: 'dt-22612468691004131',
+          isAdmin: false,
+          exp: Math.floor(Date.now() / 1000) + 600,
+        },
+        deriveSessionSecret([wizSessionSecret])
+      )}`;
       runtime.repo.upsertOrganizations([
         {
           id: 'ORG-WIZ',
@@ -2082,11 +2118,11 @@ describe('集团 AI 智能报销助手 M0 + M1 全链路集成测试 (T01 - T16)
         ],
       });
 
-      // 1. 拉取分贝通费用模板、自定义归属下拉与票夹状态
+      // 1. 拉取分贝通费用模板、自定义归属下拉与票夹状态（M1.5.1：需本人员工会话）
       const tplRes = await runtime.app.inject({
         method: 'GET',
         url: `/api/fenbeitong/expense-template?categoryId=600000000000000000000002&taskId=${t.task.id}`,
-        headers: { 'x-mock-employee-id': actor.employeeId },
+        headers: { cookie: wizEmpCookie },
       });
       expect(tplRes.statusCode).toBe(200);
       const tplBody = tplRes.json();

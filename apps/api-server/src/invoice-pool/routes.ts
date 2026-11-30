@@ -22,8 +22,14 @@ const mailboxCredentialSchema = z
 
 export const bindingId=(a:ActorContext):string => Buffer.from(JSON.stringify([a.environment,a.tenantId,a.employeeId])).toString('base64url');
 
-export async function registerInvoicePoolRoutes(app:FastifyInstance,pool:InvoicePoolService,
-  actor:(req:FastifyRequest)=>ActorContext,trustedHttpsProxy:boolean,allowHttpBinding=false):Promise<void> {
+export async function registerInvoicePoolRoutes(
+  app: FastifyInstance,
+  pool: InvoicePoolService,
+  actor: (req: FastifyRequest) => ActorContext,
+  trustedHttpsProxy: boolean,
+  allowHttpBinding = false,
+  onAudit?: (req: FastifyRequest, action: string, result: 'ALLOWED' | 'DENIED', objectId?: string | null, reason?: string | null) => void
+): Promise<void> {
   const secure=(req:FastifyRequest):boolean => req.protocol==='https'||
     (trustedHttpsProxy && ['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.raw.socket.remoteAddress||'')&&
       req.headers['x-forwarded-proto']==='https');
@@ -79,19 +85,32 @@ export async function registerInvoicePoolRoutes(app:FastifyInstance,pool:Invoice
     });
     scoped.get('/api/mailbox',async req=>{const a=actor(req);return {...pool.mailboxStatus(a),canBind:canBind(req),bindingId:bindingId(a)};});
     scoped.put('/api/mailbox',async req=>{
-      if(!canBind(req)) throw new AppError('FORBIDDEN_ERROR','当前连接未加密，请使用 HTTPS 入口自行绑定邮箱');
+      if(!canBind(req)) {
+        onAudit?.(req,'mailbox:bind','DENIED',null,'当前连接非 HTTPS，拒绝绑定邮箱授权码');
+        throw new AppError('FORBIDDEN_ERROR','当前连接未加密，请使用 HTTPS 入口自行绑定邮箱');
+      }
       const body=mailboxCredentialSchema.parse(req.body);
       await pool.bindMailbox(actor(req),body.email,body.authorizationCode,body.provider);
+      onAudit?.(req,'mailbox:bind','ALLOWED',body.email);
       return {...pool.mailboxStatus(actor(req)),canBind:true,bindingId:bindingId(actor(req))};
     });
     scoped.post('/api/mailbox/test',async req=>{
-      if(!canBind(req)) throw new AppError('FORBIDDEN_ERROR','当前连接未加密，请使用 HTTPS 入口测试邮箱连接');
+      if(!canBind(req)) {
+        onAudit?.(req,'mailbox:test','DENIED',null,'当前连接非 HTTPS，拒绝测试邮箱授权码');
+        throw new AppError('FORBIDDEN_ERROR','当前连接未加密，请使用 HTTPS 入口测试邮箱连接');
+      }
       const body=mailboxCredentialSchema.parse(req.body);
       await pool.testMailbox(actor(req),body.email,body.authorizationCode,body.provider);
+      onAudit?.(req,'mailbox:test','ALLOWED',body.email);
       return {ok:true,message:'邮箱连接成功，可以绑定；本次测试未保存授权码'};
     });
-    scoped.delete('/api/mailbox',async req=>{await pool.unbindMailbox(actor(req));return {unbound:true};});
+    scoped.delete('/api/mailbox',async req=>{
+      await pool.unbindMailbox(actor(req));
+      onAudit?.(req,'mailbox:unbind','ALLOWED',null);
+      return {unbound:true};
+    });
     scoped.post('/api/mailbox/sync',async(req,reply)=>{
+      onAudit?.(req,'mailbox:sync','ALLOWED',null);
       void pool.syncMailbox(actor(req)).catch(()=>{});
       return reply.status(202).send({accepted:true,...pool.mailboxStatus(actor(req))});
     });

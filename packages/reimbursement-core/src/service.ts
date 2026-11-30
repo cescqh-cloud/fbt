@@ -665,21 +665,10 @@ export class ReimbursementService {
       throw new AppError('FORBIDDEN_ERROR', `未授权或不存在的测试员工身份: ${actor.employeeId}`);
     }
 
-    // 真实/沙箱环境尚未同步人员映射时的兜底本地测试身份（只读查看状态用）
-    const syncedOrgs = this.repo.listOrganizations(this.options.environment, actor.tenantId);
-    const defaultOrg = syncedOrgs[0];
-    return {
-      employeeId: actor.employeeId,
-      tenantId: actor.tenantId,
-      name: `${actor.employeeId}（本地测试身份）`,
-      departmentId: 'UNSYNCED',
-      departmentName: '待同步部门',
-      organizationId: defaultOrg?.organizationId ?? actor.organizationId,
-      legalEntityId: defaultOrg?.legalEntityId ?? actor.legalEntityId,
-      legalEntityName: defaultOrg?.legalEntityName ?? '待同步法人实体',
-      allowedCategoryIds: ['*'],
-      isMock: false,
-    };
+    throw new AppError(
+      'FORBIDDEN_ERROR',
+      '当前员工尚未在系统建立有效映射或已停用，禁止回退默认身份，请联系管理员完成员工同步或重新绑定钉钉'
+    );
   }
 
   /**
@@ -1163,15 +1152,42 @@ export class ReimbursementService {
   }
 
   /**
-   * 删除当前员工的单个本地报销任务及其本地上传的附件（不触碰分贝通线上已建单据）。
+   * 删除当前员工的单个本地报销任务：
+   * - 若已产生外部财务写入凭证（已提交、待核对或存在成功/已核对/未知外部步骤），则执行软归档隐藏（archived_at），
+   *   完整保留 task、draft、task_step 核对凭证与个人票池使用记录，严禁物理销毁；
+   * - 纯本地草稿任务执行本地文件清理与物理删除，并释放票池占用。
    */
-  deleteTask(actor: ActorContext, taskId: string): { deleted: boolean; taskId: string } {
+  deleteTask(
+    actor: ActorContext,
+    taskId: string
+  ): { deleted: boolean; archived: boolean; taskId: string } {
     const task = this.assertTaskAccess(actor, taskId);
     if (task.status === 'QUEUED' || task.status === 'EXECUTING') {
       throw new AppError('CONFLICT_ERROR', '该任务正在推送执行中，请稍后再删除');
     }
 
-    // 清理本地磁盘原件与佐证附件
+    const steps = this.repo.listTaskSteps(taskId);
+    const hasExternalWriteEvidence =
+      task.status === 'SUBMITTED' ||
+      task.status === 'RECONCILIATION_REQUIRED' ||
+      Boolean(task.externalReimbursementId) ||
+      Boolean(task.externalApprovalInstanceId) ||
+      steps.some(
+        (s) =>
+          s.status === 'SUCCEEDED' ||
+          s.status === 'RECONCILED' ||
+          s.status === 'UNKNOWN_RESULT'
+      );
+
+    if (hasExternalWriteEvidence) {
+      const archived = this.repo.archiveTask(taskId);
+      this.recommendationsCache.delete(taskId);
+      this.dialogueCache.delete(taskId);
+      this.aiAnalysisCache.delete(taskId);
+      return { deleted: archived, archived: true, taskId };
+    }
+
+    // 纯本地草稿：清理本地磁盘原件与佐证附件并物理删除
     const files = this.repo.listInvoiceFilesByTask(taskId);
     for (const f of files) {
       this.storage.deleteFile?.(f.storageKey);
@@ -1193,7 +1209,7 @@ export class ReimbursementService {
     this.recommendationsCache.delete(taskId);
     this.dialogueCache.delete(taskId);
     this.aiAnalysisCache.delete(taskId);
-    return { deleted, taskId };
+    return { deleted, archived: false, taskId };
   }
 
   /**
@@ -2937,6 +2953,20 @@ export class ReimbursementService {
       throw new AppError('VALIDATION_ERROR', `非法的接口实验室操作（不在白名单中）: ${operation}`);
     }
 
+    if (this.options.environment === 'production' && meta.isWrite) {
+      const err = new AppError(
+        'FORBIDDEN_ERROR',
+        `生产环境已硬禁用接口实验室写操作 [${meta.label}]`
+      );
+      return {
+        operation,
+        isMock: false,
+        durationMs: 0,
+        success: false,
+        error: err.toJSON(),
+      };
+    }
+
     if (meta.isWrite && !input.confirmWrite) {
       throw new AppError(
         'VALIDATION_ERROR',
@@ -4155,6 +4185,9 @@ export class ReimbursementService {
   }
 
   private assertTaskEditable(task: ReimbursementTaskRecord): void {
+    if (task.archivedAt) {
+      throw new AppError('CONFLICT_ERROR', '已归档的历史任务已锁定，不可编辑或重新提交');
+    }
     const lockedStatuses = new Set([
       'QUEUED',
       'EXECUTING',

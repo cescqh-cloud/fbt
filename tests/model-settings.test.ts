@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp, type AppRuntime } from '../apps/api-server/src/app.js';
+import { deriveSessionSecret, signSessionToken } from '../apps/api-server/src/auth.js';
 
 const directories: string[] = [];
 const runtimes: AppRuntime[] = [];
@@ -180,12 +181,36 @@ describe('OpenAI 兼容模型设置', () => {
     expect((await rt.app.inject({ method: 'GET', url: '/api/settings/llm', headers: { 'x-settings-admin': 'admin' } })).statusCode).toBe(200);
   });
 
-  it('生产环境默认开启模型设置管理员保护', async () => {
+  it('生产环境默认开启强制认证与模型设置管理员保护', async () => {
     vi.stubEnv('MODEL_SETTINGS_ADMIN_REQUIRED', '');
     try {
-      const rt = await createApp({ ...paths(), appEnv: 'production' }, { enableLogger: false });
+      const secret = 'prod-model-settings-test-secret-2026';
+      const rt = await createApp(
+        { ...paths(), appEnv: 'production', sessionSecret: secret },
+        { enableLogger: false }
+      );
       runtimes.push(rt);
-      expect((await rt.app.inject('/api/settings/llm')).statusCode).toBe(403);
+      // M1.5.1：生产环境未登录先由认证门禁返回 401
+      expect((await rt.app.inject('/api/settings/llm')).statusCode).toBe(401);
+      // 普通员工登录后访问模型设置仍被 RBAC 严格返回 403
+      const empToken = signSessionToken(
+        {
+          authType: 'dingtalk',
+          employeeId: 'EMP-NORMAL-1',
+          dingtalkUserId: 'dt-normal-1',
+          isAdmin: false,
+          exp: Math.floor(Date.now() / 1000) + 600,
+        },
+        deriveSessionSecret([secret])
+      );
+      expect(
+        (
+          await rt.app.inject({
+            url: '/api/settings/llm',
+            headers: { cookie: `ai_reimb_session=${empToken}` },
+          })
+        ).statusCode
+      ).toBe(403);
     } finally {
       vi.unstubAllEnvs();
     }

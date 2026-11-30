@@ -176,6 +176,8 @@ export class AgentMemoryService {
 
   /**
    * 保存或更新当前员工本人的 L2 常用偏好（脱敏存储）。
+   * - 新建时 ID 一律由服务端生成；
+   * - 更新已有记录时必须校验租户、环境、层级（L2_PERSONAL）及所有者完全匹配，防止跨所有者/跨层覆盖。
    */
   savePersonalPreference(
     actor: ActorContext,
@@ -188,8 +190,30 @@ export class AgentMemoryService {
     }
   ): AgentMemoryRecord {
     const now = new Date().toISOString();
+    let targetId = `MEM-L2-${randomUUID().slice(0, 10).toUpperCase()}`;
+    let createdAt = now;
+
+    if (input.id?.trim()) {
+      const existing = this.repo.getAgentMemory(input.id.trim());
+      if (existing) {
+        if (
+          existing.tenantId !== actor.tenantId ||
+          existing.environment !== actor.environment ||
+          existing.layer !== 'L2_PERSONAL' ||
+          existing.ownerEmployeeId !== actor.employeeId
+        ) {
+          throw new AppError(
+            'FORBIDDEN_ERROR',
+            '禁止跨所有者或跨层级修改已有记忆条目'
+          );
+        }
+        targetId = existing.id;
+        createdAt = existing.createdAt;
+      }
+    }
+
     const record: AgentMemoryRecord = {
-      id: input.id || `MEM-L2-${randomUUID().slice(0, 10).toUpperCase()}`,
+      id: targetId,
       tenantId: actor.tenantId,
       environment: actor.environment,
       layer: 'L2_PERSONAL',
@@ -201,7 +225,7 @@ export class AgentMemoryService {
       tags: input.tags ?? [],
       content: redactSensitiveData(input.content),
       approved: true,
-      createdAt: now,
+      createdAt,
       updatedAt: now,
     };
     this.repo.upsertAgentMemory(record);
@@ -254,16 +278,40 @@ export class AgentMemoryService {
   /**
    * 财务审核 L3 部门案例（审批通过后方进入 Agent 可检索池）。
    */
-  reviewDeptCase(id: string, approved: boolean): AgentMemoryRecord {
+  reviewDeptCase(
+    id: string,
+    approved: boolean,
+    options?: {
+      tenantId?: string;
+      environment?: Environment;
+      allowedDepartmentIds?: string[];
+    }
+  ): AgentMemoryRecord {
     const existing = this.repo.getAgentMemory(id);
     if (!existing || existing.layer !== 'L3_DEPT_CASE') {
       throw new AppError('NOT_FOUND', `未找到 L3 部门案例: ${id}`);
+    }
+    if (
+      (options?.tenantId && existing.tenantId !== options.tenantId) ||
+      (options?.environment && existing.environment !== options.environment)
+    ) {
+      throw new AppError('FORBIDDEN_ERROR', '无权审核跨租户或跨环境的部门案例');
+    }
+    if (
+      options?.allowedDepartmentIds &&
+      options.allowedDepartmentIds.length > 0 &&
+      existing.departmentId &&
+      !options.allowedDepartmentIds.includes(existing.departmentId)
+    ) {
+      throw new AppError('FORBIDDEN_ERROR', '该案例所属部门不在当前审核员授权范围内');
     }
     return this.repo.approveAgentMemory(id, approved)!;
   }
 
   /**
-   * 财务/管理员维护 L4 集团版本化制度（不向 Agent 暴露此写能力）。
+   * 制度管理员维护 L4 集团版本化制度（不向 Agent 暴露此写能力）。
+   * - 新建时 ID 由服务端生成；
+   * - 更新时校验原记录属于同租户/环境的 L4_POLICY，严禁跨层覆盖。
    */
   upsertGroupPolicy(
     actor: ActorContext,
@@ -277,8 +325,29 @@ export class AgentMemoryService {
     }
   ): AgentMemoryRecord {
     const now = new Date().toISOString();
+    let targetId = `POL-${actor.environment.toUpperCase()}-${randomUUID().slice(0, 8).toUpperCase()}`;
+    let createdAt = now;
+
+    if (input.id?.trim()) {
+      const existing = this.repo.getAgentMemory(input.id.trim());
+      if (existing) {
+        if (
+          existing.tenantId !== actor.tenantId ||
+          existing.environment !== actor.environment ||
+          existing.layer !== 'L4_POLICY'
+        ) {
+          throw new AppError(
+            'FORBIDDEN_ERROR',
+            '禁止通过制度维护接口覆盖非 L4 制度记录或跨环境数据'
+          );
+        }
+        targetId = existing.id;
+        createdAt = existing.createdAt;
+      }
+    }
+
     const record: AgentMemoryRecord = {
-      id: input.id || `POL-${actor.environment.toUpperCase()}-${randomUUID().slice(0, 8).toUpperCase()}`,
+      id: targetId,
       tenantId: actor.tenantId,
       environment: actor.environment,
       layer: 'L4_POLICY',
@@ -293,14 +362,20 @@ export class AgentMemoryService {
         authority: '集团财务制度（L4 最高优先级）',
       },
       approved: true,
-      createdAt: now,
+      createdAt,
       updatedAt: now,
     };
     this.repo.upsertAgentMemory(record);
     return record;
   }
 
-  listMemoriesForUi(actor: ActorContext) {
+  listMemoriesForUi(
+    actor: ActorContext,
+    options?: {
+      canViewPendingL3?: boolean;
+      departmentId?: string | null;
+    }
+  ) {
     this.ensureDefaultPolicies(actor.tenantId, actor.environment);
     const policies = this.repo.listAgentMemories({
       tenantId: actor.tenantId,
@@ -308,12 +383,18 @@ export class AgentMemoryService {
       layer: 'L4_POLICY',
       limit: 100,
     });
-    const deptCases = this.repo.listAgentMemories({
+    const allDeptCases = this.repo.listAgentMemories({
       tenantId: actor.tenantId,
       environment: actor.environment,
       layer: 'L3_DEPT_CASE',
+      approvedOnly: !options?.canViewPendingL3,
       limit: 100,
     });
+    const deptCases = options?.canViewPendingL3
+      ? allDeptCases
+      : allDeptCases.filter(
+          (c) => !c.departmentId || !options?.departmentId || c.departmentId === options.departmentId
+        );
     const personal = this.repo.listAgentMemories({
       tenantId: actor.tenantId,
       environment: actor.environment,
@@ -324,7 +405,15 @@ export class AgentMemoryService {
     return { policies, deptCases, personal };
   }
 
-  deleteMemoryForActor(actor: ActorContext, id: string): boolean {
+  deleteMemoryForActor(
+    actor: ActorContext,
+    id: string,
+    options?: {
+      canDeleteL3?: boolean;
+      canDeleteL4?: boolean;
+      allowedDepartmentIds?: string[];
+    }
+  ): boolean {
     const existing = this.repo.getAgentMemory(id);
     if (!existing) {
       throw new AppError('NOT_FOUND', `记忆条目不存在: ${id}`);
@@ -335,12 +424,32 @@ export class AgentMemoryService {
     ) {
       throw new AppError('FORBIDDEN_ERROR', '无权删除跨环境或跨租户记忆条目');
     }
-    if (
-      existing.layer === 'L2_PERSONAL' &&
-      existing.ownerEmployeeId !== actor.employeeId
-    ) {
-      throw new AppError('FORBIDDEN_ERROR', '只能清理本人的 L2 个人记忆');
+    if (existing.layer === 'L2_PERSONAL') {
+      if (existing.ownerEmployeeId !== actor.employeeId) {
+        throw new AppError('FORBIDDEN_ERROR', '只能清理本人的 L2 个人记忆');
+      }
+      return this.repo.deleteAgentMemory(id);
     }
-    return this.repo.deleteAgentMemory(id);
+    if (existing.layer === 'L3_DEPT_CASE') {
+      if (!options?.canDeleteL3) {
+        throw new AppError('FORBIDDEN_ERROR', '删除 L3 部门案例需要财务审核员或制度管理员权限');
+      }
+      if (
+        options.allowedDepartmentIds &&
+        options.allowedDepartmentIds.length > 0 &&
+        existing.departmentId &&
+        !options.allowedDepartmentIds.includes(existing.departmentId)
+      ) {
+        throw new AppError('FORBIDDEN_ERROR', '该案例所属部门不在您的管理范围内');
+      }
+      return this.repo.deleteAgentMemory(id);
+    }
+    if (existing.layer === 'L4_POLICY') {
+      if (!options?.canDeleteL4) {
+        throw new AppError('FORBIDDEN_ERROR', '删除 L4 集团制度仅限制度管理员操作');
+      }
+      return this.repo.deleteAgentMemory(id);
+    }
+    throw new AppError('FORBIDDEN_ERROR', '无权删除该层级的记忆条目');
   }
 }
