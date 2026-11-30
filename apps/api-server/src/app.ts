@@ -55,7 +55,7 @@ import {
   type RoleGrantSubjectType,
 } from '@ai-reimbursement/shared';
 import { LocalFileStorage } from '@ai-reimbursement/storage';
-import { LocalTaskQueue } from '@ai-reimbursement/task-queue';
+import { LocalTaskQueue, PersistentJobQueue } from '@ai-reimbursement/task-queue';
 import { loadConfigFromEnv, type ServerConfig } from './config.js';
 import {
   buildClearSessionCookieHeader,
@@ -96,6 +96,7 @@ import { CredentialVault } from './invoice-pool/credentials.js';
 import { QqMailboxConnector, type MailboxConnector } from './invoice-pool/mailbox.js';
 import { InvoicePoolService } from './invoice-pool/service.js';
 import { registerInvoicePoolRoutes } from './invoice-pool/routes.js';
+import { registerJobRoutes } from './routes/jobs.js';
 
 export interface AppRuntime {
   app: FastifyInstance;
@@ -106,6 +107,7 @@ export interface AppRuntime {
   agentRuntime: ReimbursementAgentRuntime;
   modelGateway: ModelGateway;
   queue: LocalTaskQueue;
+  persistentQueue: PersistentJobQueue;
   adapter: FenbeitongAdapter;
   dingtalkClient: DingTalkClient;
   dingtalkBot: DingTalkStreamBot;
@@ -240,7 +242,23 @@ export async function createApp(
   repo.seedMockDefaults();
 
   const storage = new LocalFileStorage(config.fileStoragePath);
-  const queue = new LocalTaskQueue();
+  const queueConcurrency = {
+    OCR: config.queueConcurrencyOcr ?? 4,
+    AI: config.queueConcurrencyAi ?? 6,
+    MAILBOX: config.queueConcurrencyMailbox ?? 3,
+    FBT_READ: config.queueConcurrencyFbtRead ?? 4,
+    FBT_WRITE: config.queueConcurrencyFbtWrite ?? 2,
+    maxJobsPerEmployee: config.queueMaxJobsPerEmployee ?? 12,
+    maxQueueLength: config.queueMaxLength ?? 200,
+  };
+  const queue = new LocalTaskQueue(queueConcurrency);
+  const persistentQueue = new PersistentJobQueue(repo, queue, {
+    environment: config.appEnv,
+    enabled: config.persistentQueue !== false,
+    concurrency: queueConcurrency,
+  });
+  // M1.5.4 启动时回收所有过期 running 租约（FBT_WRITE 转 reconcile_required 禁止盲重推）
+  persistentQueue.recoverOnStartup();
 
   const invoicePipeline = new InvoiceRecognitionPipeline({
     provider: config.ocrProvider,
@@ -1230,6 +1248,7 @@ export async function createApp(
         simpleWorkbench: config.simpleWorkbench !== false,
         unifiedAnalysis: config.unifiedAnalysis !== false,
         memoryLearning: config.memoryLearning !== false,
+        persistentQueue: config.persistentQueue !== false,
       },
       capabilities,
     };
@@ -1792,7 +1811,7 @@ export async function createApp(
     return service.runAiAnalysis(actor, id);
   });
 
-  // M1.5.2：统一确定性分析编排、报销事件归组、统一预审与集中追问回答
+  // M1.5.2 + M1.5.4：统一确定性分析编排（接入持久化队列追踪与 AI 资源信号量隔离）
   app.post('/api/tasks/:id/analysis-runs', async (req, reply) => {
     if (config.unifiedAnalysis === false) {
       throw new AppError('CONFLICT_ERROR', '当前环境已通过 UNIFIED_ANALYSIS=false 关闭统一分析入口');
@@ -1800,9 +1819,31 @@ export async function createApp(
     const actor = resolveActor(req);
     const { id } = req.params as { id: string };
     const body = createAnalysisRunBodySchema.parse(req.body ?? {});
-    const result = await service.analyzeTask(actor, id, body);
+    const { value: result, job } = await persistentQueue.trackAndExecute(
+      {
+        tenantId: actor.tenantId,
+        environment: config.appEnv,
+        actorId: actor.employeeId,
+        taskId: id,
+        type: 'AI',
+        payloadRef: {
+          hasUserNote: Boolean(body.userNote?.trim()),
+          scenario: body.scenario ?? null,
+        },
+      },
+      () => service.analyzeTask(actor, id, body),
+      {
+        partitionKey: `analyze:${id}`,
+        summarizeResult: (r) => ({
+          runId: r.run.id,
+          status: r.run.status,
+          deduplicated: r.run.deduplicated,
+        }),
+      }
+    );
     return reply.status(202).send({
       runId: result.run.id,
+      jobId: job?.id ?? null,
       ...result,
     });
   });
@@ -2311,6 +2352,17 @@ export async function createApp(
     return { revoked: true };
   });
 
+  registerJobRoutes(app, {
+    environment: config.appEnv,
+    repo,
+    service,
+    queue,
+    persistentQueue,
+    resolvePrincipal,
+    resolveActor,
+    requireAction,
+  });
+
   const invoicePool = new InvoicePoolService(repo, storage, invoicePipeline, service,
     new CredentialVault(config.mailboxEncryptionKeyPath),
     options?.mailboxConnector ?? new QqMailboxConnector(config.maxFileMb * 1024 * 1024),
@@ -2370,6 +2422,7 @@ export async function createApp(
     },
     modelGateway,
     queue,
+    persistentQueue,
     adapter,
     dingtalkClient,
     dingtalkBot,

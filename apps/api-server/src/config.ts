@@ -67,6 +67,16 @@ export interface ServerConfig {
   llmInputCostPer1kCny?: number | null;
   /** M1.5.3：可选配置的每千输出 Token 估算单价（人民币），未配置时诚实标 unknown */
   llmOutputCostPer1kCny?: number | null;
+  /** M1.5.4 功能开关：默认启用持久化异步队列追踪（关闭时回退内存队列，不影响安全保护） */
+  persistentQueue?: boolean;
+  /** M1.5.4 队列分类全局并发起始配置（需按供应商配额与实际压测调整） */
+  queueConcurrencyOcr?: number;
+  queueConcurrencyAi?: number;
+  queueConcurrencyMailbox?: number;
+  queueConcurrencyFbtRead?: number;
+  queueConcurrencyFbtWrite?: number;
+  queueMaxJobsPerEmployee?: number;
+  queueMaxLength?: number;
   modelSettingsAdminRequired: boolean;
   maxFileMb: number;
   maxFilesPerTask: number;
@@ -228,6 +238,22 @@ export function loadConfigFromEnv(
         : process.env.LLM_OUTPUT_COST_PER_1K_CNY
           ? Number(process.env.LLM_OUTPUT_COST_PER_1K_CNY)
           : null,
+    persistentQueue:
+      overrides?.persistentQueue ?? process.env.PERSISTENT_QUEUE !== 'false',
+    queueConcurrencyOcr:
+      overrides?.queueConcurrencyOcr ?? Number(process.env.QUEUE_CONCURRENCY_OCR ?? 4),
+    queueConcurrencyAi:
+      overrides?.queueConcurrencyAi ?? Number(process.env.QUEUE_CONCURRENCY_AI ?? 6),
+    queueConcurrencyMailbox:
+      overrides?.queueConcurrencyMailbox ?? Number(process.env.QUEUE_CONCURRENCY_MAILBOX ?? 3),
+    queueConcurrencyFbtRead:
+      overrides?.queueConcurrencyFbtRead ?? Number(process.env.QUEUE_CONCURRENCY_FBT_READ ?? 4),
+    queueConcurrencyFbtWrite:
+      overrides?.queueConcurrencyFbtWrite ?? Number(process.env.QUEUE_CONCURRENCY_FBT_WRITE ?? 2),
+    queueMaxJobsPerEmployee:
+      overrides?.queueMaxJobsPerEmployee ?? Number(process.env.QUEUE_MAX_JOBS_PER_EMPLOYEE ?? 12),
+    queueMaxLength:
+      overrides?.queueMaxLength ?? Number(process.env.QUEUE_MAX_LENGTH ?? 200),
     modelSettingsAdminRequired: overrides?.modelSettingsAdminRequired ??
       (process.env.MODEL_SETTINGS_ADMIN_REQUIRED ? process.env.MODEL_SETTINGS_ADMIN_REQUIRED === 'true' : appEnv !== 'mock'),
     maxFileMb: overrides?.maxFileMb ?? Number(process.env.MAX_FILE_MB ?? 20),

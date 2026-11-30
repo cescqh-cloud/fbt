@@ -139,6 +139,7 @@ export interface SettingsResponse {
     simpleWorkbench: boolean;
     unifiedAnalysis: boolean;
     memoryLearning?: boolean;
+    persistentQueue?: boolean;
   };
   limits: {
     maxFileMb: number;
