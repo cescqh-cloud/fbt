@@ -17,6 +17,8 @@ import type {
   Invoice,
   InvoiceFileRecord,
   MemoryLayer,
+  MemoryStatus,
+  ModelUsageRecord,
   ReimbursementDraft,
   ReimbursementTaskRecord,
   RoleGrantRecord,
@@ -191,6 +193,16 @@ export interface ReimbursementRepository {
   }): ApiCallLogRecord[];
 
   insertClassificationFeedback(feedback: ClassificationFeedback): void;
+  getClassificationFeedback(id: string): ClassificationFeedback | null;
+  reviewClassificationFeedback(
+    id: string,
+    patch: {
+      outcomeStatus: 'FINANCE_CONFIRMED' | 'FINANCE_REJECTED';
+      reasonCode?: string | null;
+      reviewedBy: string;
+      reviewedAt: string;
+    }
+  ): ClassificationFeedback | null;
   listClassificationFeedback(
     environment: Environment,
     limit?: number
@@ -216,7 +228,22 @@ export interface ReimbursementRepository {
     limit?: number;
   }): AgentMemoryRecord[];
   getAgentMemory(id: string): AgentMemoryRecord | null;
-  approveAgentMemory(id: string, approved: boolean): AgentMemoryRecord | null;
+  approveAgentMemory(
+    id: string,
+    approved: boolean,
+    options?: { reviewerId?: string | null; status?: MemoryStatus }
+  ): AgentMemoryRecord | null;
+  updateAgentMemoryStatus(
+    id: string,
+    status: MemoryStatus,
+    options?: { confirmedAt?: string | null; reviewerId?: string | null }
+  ): AgentMemoryRecord | null;
+  markL3CasesNeedsReverify(
+    tenantId: string,
+    environment: Environment,
+    excludePolicyVersion: string
+  ): number;
+  touchAgentMemoryUsed(id: string): void;
   deleteAgentMemory(id: string): boolean;
   clearPersonalMemories(
     tenantId: string,
@@ -254,4 +281,20 @@ export interface ReimbursementRepository {
   getAnalysisRun(id: string): AnalysisRunRecord | null;
   getLatestAnalysisRunByTask(taskId: string): AnalysisRunRecord | null;
   findCompletedAnalysisRunByHash(taskId: string, inputHash: string): AnalysisRunRecord | null;
+
+  // M1.5.3：模型调用与 Token/成本治理统计
+  insertModelUsage(record: ModelUsageRecord): void;
+  listModelUsage(filter: {
+    tenantId: string;
+    environment: Environment;
+    employeeId?: string;
+    sinceIso?: string;
+    limit?: number;
+  }): ModelUsageRecord[];
+  getDailyModelUsageSummary(filter: {
+    tenantId: string;
+    environment: Environment;
+    employeeId: string;
+    sinceIso: string;
+  }): { callCount: number; totalTokens: number };
 }

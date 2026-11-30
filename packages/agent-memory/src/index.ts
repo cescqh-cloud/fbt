@@ -3,52 +3,36 @@ import type { ReimbursementRepository } from '@ai-reimbursement/database';
 import {
   AppError,
   DEFAULT_POLICY_VERSION,
-  redactSensitiveData,
   type ActorContext,
   type AgentMemoryRecord,
+  type ClassificationFeedback,
   type Environment,
 } from '@ai-reimbursement/shared';
 import {
   buildGroupVoucherPolicyMemories,
   GROUP_VOUCHER_POLICY_VERSION,
 } from './voucher-standards.js';
+import {
+  filterAndRankMemories,
+  type MemoryScopeFilter,
+} from './retrieval.js';
+import {
+  confirmOrDisablePersonalCandidate,
+  evaluatePersonalCandidateFromFeedback,
+  sanitizeMemoryContent,
+  type CandidateGenerationOptions,
+  type CandidateGenerationResult,
+} from './governance.js';
 
 export * from './voucher-standards.js';
-
-function scoreTextRelevance(query: string, haystacks: string[]): number {
-  const normalizedQuery = query.trim().toLowerCase();
-  if (!normalizedQuery) return 1;
-  const full = haystacks.join(' ').toLowerCase();
-  let score = 0;
-
-  // 整体命中
-  if (full.includes(normalizedQuery)) score += 20;
-
-  // 拆分中文/英文词元（支持 2 字 bigram 提升中文召回率）
-  const tokens = normalizedQuery
-    .split(/[\s,，。；;、/]+/)
-    .map((t) => t.trim())
-    .filter(Boolean);
-
-  for (const tok of tokens) {
-    if (full.includes(tok)) score += 8;
-    if (tok.length >= 2) {
-      for (let i = 0; i < tok.length - 1; i += 1) {
-        const bg = tok.slice(i, i + 2);
-        if (/^[\u4e00-\u9fa5]{2}$/.test(bg) && full.includes(bg)) {
-          score += 3;
-        }
-      }
-    }
-  }
-  return score;
-}
+export * from './retrieval.js';
+export * from './governance.js';
 
 /**
- * M2 四层业务记忆与受控检索服务：
+ * M2 + M1.5.3 四层业务记忆与受控检索治理服务：
  * - L1：当前任务上下文（由 Task/Draft/AgentSession 承载）
- * - L2：员工本人已确认偏好与常用场景（按 ownerEmployeeId 强隔离，本人可清理）
- * - L3：经财务审核通过（approved=true）的部门脱敏案例
+ * - L2：员工本人已确认偏好与常用场景（按 ownerEmployeeId 强隔离，候选需本人确认后生效，可停用/清理）
+ * - L3：经财务审核通过（approved=true 且 status='ACTIVE'）的部门脱敏案例（绝不自动晋升；制度变更自动转 NEEDS_REVERIFY）
  * - L4：集团版本化制度（最高优先级，Agent 不可改写）
  */
 export class AgentMemoryService {
@@ -79,17 +63,25 @@ export class AgentMemoryService {
     }
 
     for (const pol of buildGroupVoucherPolicyMemories(tenantId, environment, now)) {
-      this.repo.upsertAgentMemory(pol);
+      this.repo.upsertAgentMemory({
+        ...pol,
+        status: 'ACTIVE',
+        sourceType: 'policy_seed',
+      });
     }
   }
 
   /**
-   * 检索生效且已审核的 L4 集团报销制度。
+   * 检索生效且已审核的 L4 集团报销制度：
+   * - 严格先按租户、环境、状态（ACTIVE）、生效期（validFrom/validTo/expiresAt）与 scope 过滤；
+   * - 再使用中文同义词 + 词元 + 2字 bigram 相关性排序；
+   * - 无匹配时明确返回空数组（绝不塞无关默认条目充数）。
    */
   searchPolicies(
     actor: ActorContext,
     query: string,
-    limit = 5
+    limit = 5,
+    scopeFilter?: MemoryScopeFilter
   ): AgentMemoryRecord[] {
     this.ensureDefaultPolicies(actor.tenantId, actor.environment);
     const all = this.repo.listAgentMemories({
@@ -97,36 +89,36 @@ export class AgentMemoryService {
       environment: actor.environment,
       layer: 'L4_POLICY',
       approvedOnly: true,
-      limit: 100,
+      limit: 200,
     });
 
-    const scored = all
-      .map((rec) => ({
-        rec,
-        score: scoreTextRelevance(query, [
-          rec.title,
-          rec.summary,
-          rec.tags.join(' '),
-          JSON.stringify(rec.content),
-        ]),
-      }))
-      .filter((x) => (query.trim() ? x.score > 0 : true))
-      .sort((a, b) => b.score - a.score);
+    const hits = filterAndRankMemories(all, query, {
+      limit,
+      scopeFilter: {
+        legalEntityId: scopeFilter?.legalEntityId ?? actor.legalEntityId,
+        sector: scopeFilter?.sector ?? null,
+        categoryId: scopeFilter?.categoryId ?? null,
+      },
+    });
 
-    return (scored.length > 0 ? scored : all.map((rec) => ({ rec, score: 0 })))
-      .slice(0, limit)
-      .map((x) => x.rec);
+    for (const hit of hits) {
+      this.repo.touchAgentMemoryUsed(hit.record.id);
+    }
+    return hits.map((h) => h.record);
   }
 
   /**
-   * 检索受控相似案例（仅返回 L3 已财务审核的脱敏部门案例 + L2 当前员工本人偏好）。
-   * 严禁跨员工返回他人私有偏好，严禁返回未审核案例。
+   * 检索受控相似案例（仅返回 status='ACTIVE' 且 approved=true 的 L3 部门案例 + 本人已确认生效的 L2 偏好）。
+   * - 严禁跨员工返回他人私有偏好；
+   * - 严禁返回未审核/待复核（NEEDS_REVERIFY）/未确认候选（CANDIDATE）/已停用（DISABLED）/已过期条目；
+   * - 部门为空时绝不扩大到特定部门的私有案例（仅命中 departmentId=null 的通用案例）。
    */
   searchSimilarCases(
     actor: ActorContext,
     departmentId: string | null,
     query: string,
-    limit = 5
+    limit = 5,
+    scopeFilter?: Omit<MemoryScopeFilter, 'departmentId'>
   ): {
     personalPreferences: AgentMemoryRecord[];
     approvedDeptCases: AgentMemoryRecord[];
@@ -138,37 +130,43 @@ export class AgentMemoryService {
       layer: 'L2_PERSONAL',
       ownerEmployeeId: actor.employeeId,
       approvedOnly: true,
-      limit: 50,
+      limit: 100,
     });
 
+    // 注意：先取出当前租户/环境全部已审核 L3，再由 filterAndRankMemories 严格按 departmentId 边界过滤
+    // 这样当 departmentId 为空时不会误扩大到其他部门的私有案例
     const deptAll = this.repo.listAgentMemories({
       tenantId: actor.tenantId,
       environment: actor.environment,
       layer: 'L3_DEPT_CASE',
-      departmentId: departmentId ?? undefined,
       approvedOnly: true,
-      limit: 50,
+      limit: 200,
     });
 
-    const rank = (items: AgentMemoryRecord[]) =>
-      items
-        .map((rec) => ({
-          rec,
-          score: scoreTextRelevance(query, [
-            rec.title,
-            rec.summary,
-            rec.tags.join(' '),
-            JSON.stringify(rec.content),
-          ]),
-        }))
-        .filter((x) => (query.trim() ? x.score > 0 : true))
-        .sort((a, b) => b.score - a.score)
-        .slice(0, limit)
-        .map((x) => x.rec);
+    const effectiveScope: MemoryScopeFilter = {
+      legalEntityId: scopeFilter?.legalEntityId ?? actor.legalEntityId,
+      departmentId: departmentId ?? null,
+      sector: scopeFilter?.sector ?? null,
+      categoryId: scopeFilter?.categoryId ?? null,
+    };
+
+    const personalHits = filterAndRankMemories(personalAll, query, {
+      limit,
+      scopeFilter: effectiveScope,
+    });
+    const deptHits = filterAndRankMemories(deptAll, query, {
+      limit,
+      scopeFilter: effectiveScope,
+      preferDepartmentId: departmentId ?? null,
+    });
+
+    for (const h of [...personalHits, ...deptHits]) {
+      this.repo.touchAgentMemoryUsed(h.record.id);
+    }
 
     return {
-      personalPreferences: rank(personalAll),
-      approvedDeptCases: rank(deptAll),
+      personalPreferences: personalHits.map((h) => h.record),
+      approvedDeptCases: deptHits.map((h) => h.record),
       precedenceNotice:
         '历史案例与个人习惯仅供参考；若与当前生效的 L4 集团制度冲突，一律以 L4 集团制度为准。',
     };
@@ -187,11 +185,13 @@ export class AgentMemoryService {
       summary: string;
       tags?: string[];
       content: Record<string, unknown>;
+      expiresAt?: string | null;
     }
   ): AgentMemoryRecord {
     const now = new Date().toISOString();
     let targetId = `MEM-L2-${randomUUID().slice(0, 10).toUpperCase()}`;
     let createdAt = now;
+    let revision = 1;
 
     if (input.id?.trim()) {
       const existing = this.repo.getAgentMemory(input.id.trim());
@@ -209,6 +209,7 @@ export class AgentMemoryService {
         }
         targetId = existing.id;
         createdAt = existing.createdAt;
+        revision = (existing.revision ?? 1) + 1;
       }
     }
 
@@ -223,13 +224,51 @@ export class AgentMemoryService {
       title: input.title.trim(),
       summary: input.summary.trim(),
       tags: input.tags ?? [],
-      content: redactSensitiveData(input.content),
+      content: sanitizeMemoryContent(input.content),
       approved: true,
+      status: 'ACTIVE',
+      scope: {
+        legalEntityId: actor.legalEntityId,
+      },
+      sourceType: 'manual',
+      sourceId: null,
+      evidenceCount: 1,
+      lastConfirmedAt: now,
+      expiresAt: input.expiresAt ?? null,
+      reviewerId: actor.employeeId,
+      revision,
       createdAt,
       updatedAt: now,
     };
     this.repo.upsertAgentMemory(record);
     return record;
+  }
+
+  /**
+   * 根据员工反馈尝试生成或更新本人 L2 偏好候选（绝不修改 L4 规则，绝不自动晋升 L3）。
+   */
+  recordFeedbackAndEvaluateCandidate(
+    actor: ActorContext,
+    feedback: ClassificationFeedback,
+    options?: CandidateGenerationOptions
+  ): CandidateGenerationResult {
+    return evaluatePersonalCandidateFromFeedback(
+      this.repo,
+      actor,
+      feedback,
+      options
+    );
+  }
+
+  /**
+   * 员工本人确认启用或停用 L2 偏好候选（严格本人校验）。
+   */
+  confirmPersonalCandidate(
+    actor: ActorContext,
+    memoryId: string,
+    action: 'confirm' | 'disable'
+  ): AgentMemoryRecord {
+    return confirmOrDisablePersonalCandidate(this.repo, actor, memoryId, action);
   }
 
   clearPersonalPreferences(actor: ActorContext): number {
@@ -241,7 +280,7 @@ export class AgentMemoryService {
   }
 
   /**
-   * 创建待财务审核的 L3 部门脱敏案例（默认 approved=false，审核通过后方可供 Agent 检索）。
+   * 创建待财务审核的 L3 部门脱敏案例（默认 approved=false, status='CANDIDATE'，审核通过后方可供 Agent 检索）。
    */
   submitDeptCaseCandidate(
     actor: ActorContext,
@@ -252,6 +291,9 @@ export class AgentMemoryService {
       tags?: string[];
       content: Record<string, unknown>;
       policyVersion?: string;
+      validFrom?: string | null;
+      validTo?: string | null;
+      expiresAt?: string | null;
     }
   ): AgentMemoryRecord {
     const now = new Date().toISOString();
@@ -262,12 +304,23 @@ export class AgentMemoryService {
       layer: 'L3_DEPT_CASE',
       ownerEmployeeId: null,
       departmentId: input.departmentId ?? null,
-      policyVersion: input.policyVersion ?? DEFAULT_POLICY_VERSION,
+      policyVersion: input.policyVersion ?? GROUP_VOUCHER_POLICY_VERSION,
       title: input.title.trim(),
       summary: input.summary.trim(),
       tags: input.tags ?? [],
-      content: redactSensitiveData(input.content),
+      content: sanitizeMemoryContent(input.content),
       approved: false, // 强制先待财务审核
+      status: 'CANDIDATE',
+      scope: {
+        departmentId: input.departmentId ?? null,
+      },
+      sourceType: 'manual',
+      sourceId: actor.employeeId,
+      evidenceCount: 1,
+      validFrom: input.validFrom ?? null,
+      validTo: input.validTo ?? null,
+      expiresAt: input.expiresAt ?? null,
+      revision: 1,
       createdAt: now,
       updatedAt: now,
     };
@@ -276,7 +329,7 @@ export class AgentMemoryService {
   }
 
   /**
-   * 财务审核 L3 部门案例（审批通过后方进入 Agent 可检索池）。
+   * 财务审核 L3 部门案例（审批通过后方进入 Agent 可检索池；也可将 NEEDS_REVERIFY 案例重新复核为 ACTIVE）。
    */
   reviewDeptCase(
     id: string,
@@ -285,6 +338,8 @@ export class AgentMemoryService {
       tenantId?: string;
       environment?: Environment;
       allowedDepartmentIds?: string[];
+      reviewerId?: string;
+      policyVersion?: string;
     }
   ): AgentMemoryRecord {
     const existing = this.repo.getAgentMemory(id);
@@ -305,13 +360,33 @@ export class AgentMemoryService {
     ) {
       throw new AppError('FORBIDDEN_ERROR', '该案例所属部门不在当前审核员授权范围内');
     }
-    return this.repo.approveAgentMemory(id, approved)!;
+
+    if (options?.policyVersion && approved) {
+      const now = new Date().toISOString();
+      const refreshed: AgentMemoryRecord = {
+        ...existing,
+        policyVersion: options.policyVersion,
+        approved: true,
+        status: 'ACTIVE',
+        lastConfirmedAt: now,
+        reviewerId: options.reviewerId ?? existing.reviewerId ?? null,
+        revision: (existing.revision ?? 1) + 1,
+        updatedAt: now,
+      };
+      this.repo.upsertAgentMemory(refreshed);
+      return refreshed;
+    }
+
+    return this.repo.approveAgentMemory(id, approved, {
+      reviewerId: options?.reviewerId ?? null,
+    })!;
   }
 
   /**
    * 制度管理员维护 L4 集团版本化制度（不向 Agent 暴露此写能力）。
    * - 新建时 ID 由服务端生成；
-   * - 更新时校验原记录属于同租户/环境的 L4_POLICY，严禁跨层覆盖。
+   * - 更新时校验原记录属于同租户/环境的 L4_POLICY，严禁跨层覆盖；
+   * - 制度版本变化后，自动将旧版本 L3 案例置为 NEEDS_REVERIFY 移出自动检索池，待财务复核。
    */
   upsertGroupPolicy(
     actor: ActorContext,
@@ -322,11 +397,14 @@ export class AgentMemoryService {
       policyVersion: string;
       tags?: string[];
       rules: string[];
+      validFrom?: string | null;
+      validTo?: string | null;
     }
-  ): AgentMemoryRecord {
+  ): AgentMemoryRecord & { invalidatedL3Count?: number } {
     const now = new Date().toISOString();
     let targetId = `POL-${actor.environment.toUpperCase()}-${randomUUID().slice(0, 8).toUpperCase()}`;
     let createdAt = now;
+    let revision = 1;
 
     if (input.id?.trim()) {
       const existing = this.repo.getAgentMemory(input.id.trim());
@@ -343,9 +421,11 @@ export class AgentMemoryService {
         }
         targetId = existing.id;
         createdAt = existing.createdAt;
+        revision = (existing.revision ?? 1) + 1;
       }
     }
 
+    const effectiveVersion = input.policyVersion.trim() || DEFAULT_POLICY_VERSION;
     const record: AgentMemoryRecord = {
       id: targetId,
       tenantId: actor.tenantId,
@@ -353,7 +433,7 @@ export class AgentMemoryService {
       layer: 'L4_POLICY',
       ownerEmployeeId: null,
       departmentId: null,
-      policyVersion: input.policyVersion.trim() || DEFAULT_POLICY_VERSION,
+      policyVersion: effectiveVersion,
       title: input.title.trim(),
       summary: input.summary.trim(),
       tags: input.tags ?? [],
@@ -362,11 +442,28 @@ export class AgentMemoryService {
         authority: '集团财务制度（L4 最高优先级）',
       },
       approved: true,
+      status: 'ACTIVE',
+      sourceType: 'manual',
+      reviewerId: actor.employeeId,
+      revision,
+      validFrom: input.validFrom ?? null,
+      validTo: input.validTo ?? null,
       createdAt,
       updatedAt: now,
     };
     this.repo.upsertAgentMemory(record);
-    return record;
+
+    // 制度变更触发旧版本 L3 案例待复核（NEEDS_REVERIFY）
+    const invalidatedL3Count = this.repo.markL3CasesNeedsReverify(
+      actor.tenantId,
+      actor.environment,
+      effectiveVersion
+    );
+
+    return {
+      ...record,
+      invalidatedL3Count,
+    };
   }
 
   listMemoriesForUi(
@@ -392,9 +489,11 @@ export class AgentMemoryService {
     });
     const deptCases = options?.canViewPendingL3
       ? allDeptCases
-      : allDeptCases.filter(
-          (c) => !c.departmentId || !options?.departmentId || c.departmentId === options.departmentId
-        );
+      : allDeptCases.filter((c) => {
+          if ((c.status ?? 'ACTIVE') !== 'ACTIVE') return false;
+          if (!options?.departmentId) return !c.departmentId;
+          return !c.departmentId || c.departmentId === options.departmentId;
+        });
     const personal = this.repo.listAgentMemories({
       tenantId: actor.tenantId,
       environment: actor.environment,

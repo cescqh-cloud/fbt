@@ -22,10 +22,15 @@ import {
   type Environment,
   type ExpenseCategory,
   type ExpenseItem,
+  type FeedbackOutcomeStatus,
   type FormSchema,
   type Invoice,
   type InvoiceFileRecord,
   type MemoryLayer,
+  type MemoryScope,
+  type MemoryStatus,
+  type ModelUsageRecord,
+  type ModelUsageStatus,
   type OrchestrationStage,
   type PrincipalScope,
   type ReimbursementDraft,
@@ -43,6 +48,8 @@ import {
 import {
   INITIAL_SQLITE_MIGRATION_ID,
   INITIAL_SQLITE_SQL,
+  LEARNING_GOVERNANCE_MIGRATION_ID,
+  LEARNING_GOVERNANCE_SQL,
   ORCHESTRATION_RUNS_MIGRATION_ID,
   ORCHESTRATION_RUNS_SQL,
   SECURITY_RBAC_AUDIT_MIGRATION_ID,
@@ -100,25 +107,54 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
     this.db.exec(INVOICE_POOL_SQL);
     this.db.exec(SECURITY_RBAC_AUDIT_SQL);
     this.db.exec(ORCHESTRATION_RUNS_SQL);
+    this.db.exec(LEARNING_GOVERNANCE_SQL);
 
-    // 幂等增量添加 archived_at 列（兼容已有生产 SQLite 数据，绝不重建表）
-    const taskCols = this.db
-      .prepare('PRAGMA table_info(reimbursement_task)')
-      .all() as Array<{ name?: string }>;
-    if (!taskCols.some((c) => c.name === 'archived_at')) {
-      this.db.exec('ALTER TABLE reimbursement_task ADD COLUMN archived_at TEXT;');
-    }
+    const ensureColumn = (table: string, col: string, defSql: string) => {
+      const cols = this.db
+        .prepare(`PRAGMA table_info(${table})`)
+        .all() as Array<{ name?: string }>;
+      if (!cols.some((c) => c.name === col)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${defSql};`);
+      }
+    };
 
-    // 幂等增量添加 M1.5.2 草稿附属事件归组与员工已确认字段保护列
-    const draftCols = this.db
-      .prepare('PRAGMA table_info(reimbursement_draft)')
-      .all() as Array<{ name?: string }>;
-    if (!draftCols.some((c) => c.name === 'events_json')) {
-      this.db.exec('ALTER TABLE reimbursement_draft ADD COLUMN events_json TEXT;');
-    }
-    if (!draftCols.some((c) => c.name === 'confirmed_fields_json')) {
-      this.db.exec('ALTER TABLE reimbursement_draft ADD COLUMN confirmed_fields_json TEXT;');
-    }
+    // 003：归档列
+    ensureColumn('reimbursement_task', 'archived_at', 'TEXT');
+
+    // 004：草稿附属事件归组与员工已确认字段保护列
+    ensureColumn('reimbursement_draft', 'events_json', 'TEXT');
+    ensureColumn('reimbursement_draft', 'confirmed_fields_json', 'TEXT');
+
+    // 005：记忆治理与生命周期列（全向后兼容旧记录）
+    ensureColumn('agent_memory', 'status', "TEXT NOT NULL DEFAULT 'ACTIVE'");
+    ensureColumn('agent_memory', 'scope_json', 'TEXT');
+    ensureColumn('agent_memory', 'source_type', 'TEXT');
+    ensureColumn('agent_memory', 'source_id', 'TEXT');
+    ensureColumn('agent_memory', 'evidence_count', 'INTEGER NOT NULL DEFAULT 1');
+    ensureColumn('agent_memory', 'last_used_at', 'TEXT');
+    ensureColumn('agent_memory', 'last_confirmed_at', 'TEXT');
+    ensureColumn('agent_memory', 'expires_at', 'TEXT');
+    ensureColumn('agent_memory', 'reviewer_id', 'TEXT');
+    ensureColumn('agent_memory', 'revision', 'INTEGER NOT NULL DEFAULT 1');
+    ensureColumn('agent_memory', 'valid_from', 'TEXT');
+    ensureColumn('agent_memory', 'valid_to', 'TEXT');
+
+    // 005：扩展分类反馈学习与财务标注列（不覆盖旧记录）
+    ensureColumn('classification_feedback', 'candidates_json', 'TEXT');
+    ensureColumn('classification_feedback', 'evidence_json', 'TEXT');
+    ensureColumn('classification_feedback', 'model_version', 'TEXT');
+    ensureColumn('classification_feedback', 'prompt_version', 'TEXT');
+    ensureColumn('classification_feedback', 'outcome_status', "TEXT NOT NULL DEFAULT 'UNKNOWN'");
+    ensureColumn('classification_feedback', 'reason_code', 'TEXT');
+    ensureColumn('classification_feedback', 'scenario', 'TEXT');
+    ensureColumn('classification_feedback', 'event_id', 'TEXT');
+    ensureColumn('classification_feedback', 'revision', 'INTEGER');
+    ensureColumn('classification_feedback', 'dedupe_key', 'TEXT');
+    ensureColumn('classification_feedback', 'reviewed_by', 'TEXT');
+    ensureColumn('classification_feedback', 'reviewed_at', 'TEXT');
+    this.db.exec(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_feedback_dedupe ON classification_feedback(environment, dedupe_key) WHERE dedupe_key IS NOT NULL;'
+    );
 
     const appliedAt = nowIso();
     const recordMigration = this.db.prepare(
@@ -128,6 +164,7 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
     recordMigration.run('002_personal_invoice_pool', appliedAt);
     recordMigration.run(SECURITY_RBAC_AUDIT_MIGRATION_ID, appliedAt);
     recordMigration.run(ORCHESTRATION_RUNS_MIGRATION_ID, appliedAt);
+    recordMigration.run(LEARNING_GOVERNANCE_MIGRATION_ID, appliedAt);
   }
 
   seedMockDefaults(): void {
@@ -1343,12 +1380,26 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
   }
 
   insertClassificationFeedback(feedback: ClassificationFeedback): void {
+    const dedupeKey = feedback.dedupeKey?.trim() || null;
+    if (dedupeKey) {
+      const existing = this.db
+        .prepare(
+          'SELECT id FROM classification_feedback WHERE environment = ? AND dedupe_key = ? LIMIT 1'
+        )
+        .get(feedback.environment, dedupeKey) as { id?: string } | undefined;
+      if (existing?.id) {
+        return; // 对同一 task/item/revision/event 去重，不重复刷反馈
+      }
+    }
     this.db
       .prepare(
         `INSERT INTO classification_feedback (
           id, task_id, item_id, environment, employee_id, recommended_category_id,
-          selected_category_id, reason, policy_version, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          selected_category_id, reason, policy_version, created_at,
+          candidates_json, evidence_json, model_version, prompt_version,
+          outcome_status, reason_code, scenario, event_id, revision, dedupe_key,
+          reviewed_by, reviewed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         feedback.id,
@@ -1360,8 +1411,56 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
         feedback.selectedCategoryId,
         feedback.reason,
         feedback.policyVersion,
-        feedback.createdAt
+        feedback.createdAt,
+        feedback.candidates ? JSON.stringify(feedback.candidates) : null,
+        feedback.evidence ? JSON.stringify(feedback.evidence) : null,
+        feedback.modelVersion ?? null,
+        feedback.promptVersion ?? null,
+        feedback.outcomeStatus ?? 'UNKNOWN',
+        feedback.reasonCode ?? null,
+        feedback.scenario ?? null,
+        feedback.eventId ?? null,
+        feedback.revision ?? null,
+        dedupeKey,
+        feedback.reviewedBy ?? null,
+        feedback.reviewedAt ?? null
       );
+  }
+
+  getClassificationFeedback(id: string): ClassificationFeedback | null {
+    const row = this.db
+      .prepare('SELECT * FROM classification_feedback WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapFeedback(row) : null;
+  }
+
+  reviewClassificationFeedback(
+    id: string,
+    patch: {
+      outcomeStatus: 'FINANCE_CONFIRMED' | 'FINANCE_REJECTED';
+      reasonCode?: string | null;
+      reviewedBy: string;
+      reviewedAt: string;
+    }
+  ): ClassificationFeedback | null {
+    const res = this.db
+      .prepare(
+        `UPDATE classification_feedback
+         SET outcome_status = ?,
+             reason_code = COALESCE(?, reason_code),
+             reviewed_by = ?,
+             reviewed_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        patch.outcomeStatus,
+        patch.reasonCode ?? null,
+        patch.reviewedBy,
+        patch.reviewedAt,
+        id
+      );
+    if (Number(res.changes) === 0) return null;
+    return this.getClassificationFeedback(id);
   }
 
   listClassificationFeedback(
@@ -1375,7 +1474,11 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
          ORDER BY created_at DESC LIMIT ?`
       )
       .all(environment, Math.min(limit, 500)) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
+    return rows.map((r) => this.mapFeedback(r));
+  }
+
+  private mapFeedback(r: Record<string, unknown>): ClassificationFeedback {
+    return {
       id: String(r.id),
       taskId: String(r.task_id),
       itemId: String(r.item_id),
@@ -1388,7 +1491,26 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
       reason: String(r.reason),
       policyVersion: String(r.policy_version),
       createdAt: String(r.created_at),
-    }));
+      candidates: r.candidates_json
+        ? (JSON.parse(String(r.candidates_json)) as string[])
+        : undefined,
+      evidence: r.evidence_json
+        ? (JSON.parse(String(r.evidence_json)) as string[])
+        : undefined,
+      modelVersion: r.model_version ? String(r.model_version) : null,
+      promptVersion: r.prompt_version ? String(r.prompt_version) : null,
+      outcomeStatus: (r.outcome_status
+        ? String(r.outcome_status)
+        : 'UNKNOWN') as FeedbackOutcomeStatus,
+      reasonCode: r.reason_code ? String(r.reason_code) : null,
+      scenario: r.scenario ? String(r.scenario) : null,
+      eventId: r.event_id ? String(r.event_id) : null,
+      revision:
+        r.revision !== null && r.revision !== undefined ? Number(r.revision) : null,
+      dedupeKey: r.dedupe_key ? String(r.dedupe_key) : null,
+      reviewedBy: r.reviewed_by ? String(r.reviewed_by) : null,
+      reviewedAt: r.reviewed_at ? String(r.reviewed_at) : null,
+    };
   }
 
   getAgentSession(
@@ -1466,18 +1588,36 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
       tags: memory.tags,
       content: memory.content,
     };
+    const nextRevision = existing ? (existing.revision ?? 1) + 1 : memory.revision ?? 1;
+    const status: MemoryStatus =
+      memory.status ?? (memory.approved ? 'ACTIVE' : 'CANDIDATE');
     this.db
       .prepare(
         `INSERT INTO agent_memory (
           id, tenant_id, environment, layer, owner_employee_id, department_id,
-          policy_version, content_json, approved, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          policy_version, content_json, approved, created_at, updated_at,
+          status, scope_json, source_type, source_id, evidence_count,
+          last_used_at, last_confirmed_at, expires_at, reviewer_id,
+          revision, valid_from, valid_to
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           department_id = excluded.department_id,
           policy_version = excluded.policy_version,
           content_json = excluded.content_json,
           approved = excluded.approved,
-          updated_at = excluded.updated_at`
+          updated_at = excluded.updated_at,
+          status = excluded.status,
+          scope_json = COALESCE(excluded.scope_json, agent_memory.scope_json),
+          source_type = COALESCE(excluded.source_type, agent_memory.source_type),
+          source_id = COALESCE(excluded.source_id, agent_memory.source_id),
+          evidence_count = excluded.evidence_count,
+          last_used_at = COALESCE(excluded.last_used_at, agent_memory.last_used_at),
+          last_confirmed_at = COALESCE(excluded.last_confirmed_at, agent_memory.last_confirmed_at),
+          expires_at = excluded.expires_at,
+          reviewer_id = COALESCE(excluded.reviewer_id, agent_memory.reviewer_id),
+          revision = excluded.revision,
+          valid_from = COALESCE(excluded.valid_from, agent_memory.valid_from),
+          valid_to = excluded.valid_to`
       )
       .run(
         memory.id,
@@ -1490,7 +1630,19 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
         JSON.stringify(payload),
         memory.approved ? 1 : 0,
         memory.createdAt,
-        memory.updatedAt
+        memory.updatedAt,
+        status,
+        memory.scope ? JSON.stringify(memory.scope) : null,
+        memory.sourceType ?? null,
+        memory.sourceId ?? null,
+        memory.evidenceCount ?? 1,
+        memory.lastUsedAt ?? null,
+        memory.lastConfirmedAt ?? null,
+        memory.expiresAt ?? null,
+        memory.reviewerId ?? null,
+        nextRevision,
+        memory.validFrom ?? null,
+        memory.validTo ?? null
       );
   }
 
@@ -1543,12 +1695,92 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
     return row ? this.mapAgentMemory(row) : null;
   }
 
-  approveAgentMemory(id: string, approved: boolean): AgentMemoryRecord | null {
+  approveAgentMemory(
+    id: string,
+    approved: boolean,
+    options?: { reviewerId?: string | null; status?: MemoryStatus }
+  ): AgentMemoryRecord | null {
+    const nextStatus: MemoryStatus =
+      options?.status ?? (approved ? 'ACTIVE' : 'DISABLED');
+    const now = nowIso();
     const res = this.db
-      .prepare('UPDATE agent_memory SET approved = ?, updated_at = ? WHERE id = ?')
-      .run(approved ? 1 : 0, nowIso(), id);
+      .prepare(
+        `UPDATE agent_memory
+         SET approved = ?,
+             status = ?,
+             reviewer_id = COALESCE(?, reviewer_id),
+             last_confirmed_at = CASE WHEN ? = 1 THEN ? ELSE last_confirmed_at END,
+             updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        approved ? 1 : 0,
+        nextStatus,
+        options?.reviewerId ?? null,
+        approved ? 1 : 0,
+        now,
+        now,
+        id
+      );
     if (Number(res.changes) === 0) return null;
     return this.getAgentMemory(id);
+  }
+
+  updateAgentMemoryStatus(
+    id: string,
+    status: MemoryStatus,
+    options?: { confirmedAt?: string | null; reviewerId?: string | null }
+  ): AgentMemoryRecord | null {
+    const now = nowIso();
+    const approved = status === 'ACTIVE' ? 1 : 0;
+    const res = this.db
+      .prepare(
+        `UPDATE agent_memory
+         SET status = ?,
+             approved = ?,
+             last_confirmed_at = COALESCE(?, last_confirmed_at),
+             reviewer_id = COALESCE(?, reviewer_id),
+             updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        status,
+        approved,
+        options?.confirmedAt ?? null,
+        options?.reviewerId ?? null,
+        now,
+        id
+      );
+    if (Number(res.changes) === 0) return null;
+    return this.getAgentMemory(id);
+  }
+
+  markL3CasesNeedsReverify(
+    tenantId: string,
+    environment: Environment,
+    excludePolicyVersion: string
+  ): number {
+    const now = nowIso();
+    const res = this.db
+      .prepare(
+        `UPDATE agent_memory
+         SET status = 'NEEDS_REVERIFY',
+             approved = 0,
+             updated_at = ?
+         WHERE tenant_id = ?
+           AND environment = ?
+           AND layer = 'L3_DEPT_CASE'
+           AND approved = 1
+           AND (policy_version IS NULL OR policy_version <> ?)`
+      )
+      .run(now, tenantId, environment, excludePolicyVersion);
+    return Number(res.changes);
+  }
+
+  touchAgentMemoryUsed(id: string): void {
+    this.db
+      .prepare('UPDATE agent_memory SET last_used_at = ? WHERE id = ?')
+      .run(nowIso(), id);
   }
 
   deleteAgentMemory(id: string): boolean {
@@ -1960,6 +2192,146 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
       approved: Number(r.approved) === 1,
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
+      status: (r.status
+        ? String(r.status)
+        : Number(r.approved) === 1
+          ? 'ACTIVE'
+          : 'CANDIDATE') as MemoryStatus,
+      scope: r.scope_json ? (JSON.parse(String(r.scope_json)) as MemoryScope) : null,
+      sourceType: r.source_type
+        ? (String(r.source_type) as AgentMemoryRecord['sourceType'])
+        : null,
+      sourceId: r.source_id ? String(r.source_id) : null,
+      evidenceCount:
+        r.evidence_count !== null && r.evidence_count !== undefined
+          ? Number(r.evidence_count)
+          : 1,
+      lastUsedAt: r.last_used_at ? String(r.last_used_at) : null,
+      lastConfirmedAt: r.last_confirmed_at ? String(r.last_confirmed_at) : null,
+      expiresAt: r.expires_at ? String(r.expires_at) : null,
+      reviewerId: r.reviewer_id ? String(r.reviewer_id) : null,
+      revision:
+        r.revision !== null && r.revision !== undefined ? Number(r.revision) : 1,
+      validFrom: r.valid_from ? String(r.valid_from) : null,
+      validTo: r.valid_to ? String(r.valid_to) : null,
+    };
+  }
+
+  // M1.5.3：模型调用与 Token/成本治理统计
+  insertModelUsage(record: ModelUsageRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO model_usage (
+          id, tenant_id, environment, employee_id, task_id, trace_id,
+          model, provider, prompt_version, input_tokens, output_tokens, cached_tokens,
+          token_usage_source, latency_ms, status, cost_estimate_cny, cost_estimate_source, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        record.id,
+        record.tenantId,
+        record.environment,
+        record.employeeId,
+        record.taskId,
+        record.traceId,
+        record.model,
+        record.provider,
+        record.promptVersion,
+        record.inputTokens,
+        record.outputTokens,
+        record.cachedTokens,
+        record.tokenUsageSource,
+        record.latencyMs,
+        record.status,
+        record.costEstimateCny,
+        record.costEstimateSource,
+        record.createdAt
+      );
+  }
+
+  listModelUsage(filter: {
+    tenantId: string;
+    environment: Environment;
+    employeeId?: string;
+    sinceIso?: string;
+    limit?: number;
+  }): ModelUsageRecord[] {
+    const clauses: string[] = ['tenant_id = ?', 'environment = ?'];
+    const params: Array<string | number> = [filter.tenantId, filter.environment];
+    if (filter.employeeId) {
+      clauses.push('employee_id = ?');
+      params.push(filter.employeeId);
+    }
+    if (filter.sinceIso) {
+      clauses.push('created_at >= ?');
+      params.push(filter.sinceIso);
+    }
+    params.push(Math.min(Math.max(filter.limit ?? 200, 1), 1000));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM model_usage
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY created_at DESC
+         LIMIT ?`
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      tenantId: String(r.tenant_id),
+      environment: r.environment as Environment,
+      employeeId: String(r.employee_id),
+      taskId: r.task_id ? String(r.task_id) : null,
+      traceId: String(r.trace_id),
+      model: String(r.model),
+      provider: String(r.provider),
+      promptVersion: String(r.prompt_version),
+      inputTokens:
+        r.input_tokens !== null && r.input_tokens !== undefined
+          ? Number(r.input_tokens)
+          : null,
+      outputTokens:
+        r.output_tokens !== null && r.output_tokens !== undefined
+          ? Number(r.output_tokens)
+          : null,
+      cachedTokens:
+        r.cached_tokens !== null && r.cached_tokens !== undefined
+          ? Number(r.cached_tokens)
+          : null,
+      tokenUsageSource: String(r.token_usage_source || 'unknown') as ModelUsageRecord['tokenUsageSource'],
+      latencyMs: Number(r.latency_ms ?? 0),
+      status: String(r.status) as ModelUsageStatus,
+      costEstimateCny:
+        r.cost_estimate_cny !== null && r.cost_estimate_cny !== undefined
+          ? Number(r.cost_estimate_cny)
+          : null,
+      costEstimateSource: String(r.cost_estimate_source || 'unknown') as ModelUsageRecord['costEstimateSource'],
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  getDailyModelUsageSummary(filter: {
+    tenantId: string;
+    environment: Environment;
+    employeeId: string;
+    sinceIso: string;
+  }): { callCount: number; totalTokens: number } {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt,
+                COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)), 0) AS total_tokens
+         FROM model_usage
+         WHERE tenant_id = ? AND environment = ? AND employee_id = ? AND created_at >= ?
+           AND status IN ('SUCCESS', 'FALLBACK')`
+      )
+      .get(
+        filter.tenantId,
+        filter.environment,
+        filter.employeeId,
+        filter.sinceIso
+      ) as { cnt?: number; total_tokens?: number } | undefined;
+    return {
+      callCount: Number(row?.cnt ?? 0),
+      totalTokens: Number(row?.total_tokens ?? 0),
     };
   }
 

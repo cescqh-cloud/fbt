@@ -1,4 +1,5 @@
 import type {
+  AdminQualityReport,
   AgentMemoryRecord,
   AgentSessionMessage,
   AgentSessionRecord,
@@ -137,6 +138,7 @@ export interface SettingsResponse {
   featureFlags?: {
     simpleWorkbench: boolean;
     unifiedAnalysis: boolean;
+    memoryLearning?: boolean;
   };
   limits: {
     maxFileMb: number;
@@ -605,6 +607,14 @@ export const api = {
     request<{ deleted: boolean }>(`/api/memory/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+  confirmPersonalCandidate: (id: string, action: 'confirm' | 'disable') =>
+    request<{ memory: AgentMemoryRecord }>(
+      `/api/memory/candidates/${encodeURIComponent(id)}/confirm`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      }
+    ),
   patchDraft: (taskId: string, body: Record<string, unknown>) =>
     request<TaskDetail>(`/api/tasks/${encodeURIComponent(taskId)}/draft`, {
       method: 'PATCH',
@@ -730,6 +740,18 @@ export const api = {
     request<{ environment: Environment; feedback: ClassificationFeedback[] }>(
       '/api/feedback'
     ),
+  reviewFeedback: (
+    id: string,
+    body: { outcomeStatus: 'FINANCE_CONFIRMED' | 'FINANCE_REJECTED'; reasonCode?: string }
+  ) =>
+    request<{ feedback: ClassificationFeedback }>(
+      `/api/feedback/${encodeURIComponent(id)}/review`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
+    ),
+  getAdminQuality: () => request<AdminQualityReport>('/api/admin/quality'),
 
   getLabOperations: () =>
     request<{

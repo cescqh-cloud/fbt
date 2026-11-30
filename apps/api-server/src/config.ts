@@ -55,6 +55,18 @@ export interface ServerConfig {
   simpleWorkbench?: boolean;
   /** M1.5.2 功能开关：默认启用统一确定性分析编排入口 */
   unifiedAnalysis?: boolean;
+  /** M1.5.3 功能开关：默认启用反馈候选学习闭环（关闭后仅记录反馈，不生成 L2 候选） */
+  memoryLearning?: boolean;
+  /** M1.5.3：生成 L2 个人偏好候选的重复确认次数阈值（默认 3） */
+  memoryCandidateThreshold?: number;
+  /** M1.5.3：单员工自然日模型调用次数硬上限（<=0 或未配置不限制） */
+  llmDailyCallLimitPerEmployee?: number;
+  /** M1.5.3：单员工自然日模型 Token 硬上限（<=0 或未配置不限制） */
+  llmDailyTokenLimitPerEmployee?: number;
+  /** M1.5.3：可选配置的每千输入 Token 估算单价（人民币），未配置时诚实标 unknown */
+  llmInputCostPer1kCny?: number | null;
+  /** M1.5.3：可选配置的每千输出 Token 估算单价（人民币），未配置时诚实标 unknown */
+  llmOutputCostPer1kCny?: number | null;
   modelSettingsAdminRequired: boolean;
   maxFileMb: number;
   maxFilesPerTask: number;
@@ -193,6 +205,29 @@ export function loadConfigFromEnv(
       overrides?.simpleWorkbench ?? process.env.SIMPLE_WORKBENCH !== 'false',
     unifiedAnalysis:
       overrides?.unifiedAnalysis ?? process.env.UNIFIED_ANALYSIS !== 'false',
+    memoryLearning:
+      overrides?.memoryLearning ?? process.env.MEMORY_LEARNING !== 'false',
+    memoryCandidateThreshold:
+      overrides?.memoryCandidateThreshold ??
+      Number(process.env.MEMORY_CANDIDATE_THRESHOLD ?? 3),
+    llmDailyCallLimitPerEmployee:
+      overrides?.llmDailyCallLimitPerEmployee ??
+      Number(process.env.LLM_DAILY_CALL_LIMIT_PER_EMPLOYEE ?? 0),
+    llmDailyTokenLimitPerEmployee:
+      overrides?.llmDailyTokenLimitPerEmployee ??
+      Number(process.env.LLM_DAILY_TOKEN_LIMIT_PER_EMPLOYEE ?? 0),
+    llmInputCostPer1kCny:
+      overrides?.llmInputCostPer1kCny !== undefined
+        ? overrides.llmInputCostPer1kCny
+        : process.env.LLM_INPUT_COST_PER_1K_CNY
+          ? Number(process.env.LLM_INPUT_COST_PER_1K_CNY)
+          : null,
+    llmOutputCostPer1kCny:
+      overrides?.llmOutputCostPer1kCny !== undefined
+        ? overrides.llmOutputCostPer1kCny
+        : process.env.LLM_OUTPUT_COST_PER_1K_CNY
+          ? Number(process.env.LLM_OUTPUT_COST_PER_1K_CNY)
+          : null,
     modelSettingsAdminRequired: overrides?.modelSettingsAdminRequired ??
       (process.env.MODEL_SETTINGS_ADMIN_REQUIRED ? process.env.MODEL_SETTINGS_ADMIN_REQUIRED === 'true' : appEnv !== 'mock'),
     maxFileMb: overrides?.maxFileMb ?? Number(process.env.MAX_FILE_MB ?? 20),

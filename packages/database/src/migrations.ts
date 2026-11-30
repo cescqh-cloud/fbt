@@ -420,3 +420,35 @@ CREATE INDEX IF NOT EXISTS idx_analysis_runs_task_time
 CREATE INDEX IF NOT EXISTS idx_analysis_runs_task_hash
   ON analysis_runs(task_id, input_hash, status);
 `;
+
+export const LEARNING_GOVERNANCE_MIGRATION_ID = '005_m153_learning_governance_usage';
+
+export const LEARNING_GOVERNANCE_SQL = `
+-- M1.5.3：模型调用与 Token/成本治理统计表
+CREATE TABLE IF NOT EXISTS model_usage (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  environment TEXT NOT NULL,
+  employee_id TEXT NOT NULL,
+  task_id TEXT,
+  trace_id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  prompt_version TEXT NOT NULL,
+  input_tokens INTEGER,
+  output_tokens INTEGER,
+  cached_tokens INTEGER,
+  token_usage_source TEXT NOT NULL DEFAULT 'unknown',
+  latency_ms INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,
+  cost_estimate_cny REAL,
+  cost_estimate_source TEXT NOT NULL DEFAULT 'unknown',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_model_usage_emp_day
+  ON model_usage(tenant_id, environment, employee_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_model_usage_env_time
+  ON model_usage(tenant_id, environment, created_at DESC);
+`;

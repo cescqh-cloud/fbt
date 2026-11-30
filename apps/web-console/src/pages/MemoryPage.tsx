@@ -1,4 +1,5 @@
 import {
+  BarChartOutlined,
   BookOutlined,
   CheckCircleOutlined,
   DeleteOutlined,
@@ -7,6 +8,7 @@ import {
   UserOutlined,
 } from '@ant-design/icons';
 import type {
+  AdminQualityReport,
   AgentMemoryRecord,
   ClassificationFeedback,
 } from '@ai-reimbursement/shared';
@@ -14,11 +16,14 @@ import {
   Alert,
   Button,
   Card,
+  Col,
   Form,
   Input,
   Modal,
   Popconfirm,
+  Row,
   Space,
+  Statistic,
   Table,
   Tabs,
   Tag,
@@ -38,11 +43,14 @@ export function MemoryPage({ permissions = [] }: MemoryPageProps) {
   const canWritePolicy = permissions.includes('memory:write_l4');
   const canReviewCase = permissions.includes('memory:review_l3');
   const canDeleteCase = permissions.includes('memory:delete_l3');
+  const canReviewFeedback = permissions.includes('feedback:review');
+  const canReadQuality = permissions.includes('admin:quality_read');
   const [policies, setPolicies] = useState<AgentMemoryRecord[]>([]);
   const [policySearch, setPolicySearch] = useState('');
   const [deptCases, setDeptCases] = useState<AgentMemoryRecord[]>([]);
   const [personal, setPersonal] = useState<AgentMemoryRecord[]>([]);
   const [feedback, setFeedback] = useState<ClassificationFeedback[]>([]);
+  const [qualityReport, setQualityReport] = useState<AdminQualityReport | null>(null);
 
   const [policyModal, setPolicyModal] = useState(false);
   const [personalModal, setPersonalModal] = useState(false);
@@ -58,6 +66,12 @@ export function MemoryPage({ permissions = [] }: MemoryPageProps) {
       setDeptCases(m.deptCases);
       setPersonal(m.personal);
       setFeedback(fb.feedback);
+      if (canReadQuality) {
+        api
+          .getAdminQuality()
+          .then((q) => setQualityReport(q))
+          .catch(() => setQualityReport(null));
+      }
     } catch (err) {
       message.error(err instanceof Error ? err.message : '加载记忆中心失败');
     }
@@ -144,6 +158,32 @@ export function MemoryPage({ permissions = [] }: MemoryPageProps) {
   const handleClearPersonal = async () => {
     const res = await api.clearPersonalMemories();
     message.success(`已清理本人 ${res.clearedCount} 条 L2 个人偏好记忆`);
+    loadAll();
+  };
+
+  const handleConfirmPersonalCandidate = async (
+    id: string,
+    action: 'confirm' | 'disable'
+  ) => {
+    await api.confirmPersonalCandidate(id, action);
+    message.success(
+      action === 'confirm'
+        ? '已确认启用该个人偏好，仅用于您本人后续推荐参考'
+        : '已停用该个人偏好，不会再参与推荐'
+    );
+    loadAll();
+  };
+
+  const handleReviewFeedback = async (
+    id: string,
+    outcomeStatus: 'FINANCE_CONFIRMED' | 'FINANCE_REJECTED'
+  ) => {
+    await api.reviewFeedback(id, { outcomeStatus });
+    message.success(
+      outcomeStatus === 'FINANCE_CONFIRMED'
+        ? '已标注为财务审核正确'
+        : '已标注为财务错误负样本（后续推荐将降低该误推类别权重）'
+    );
     loadAll();
   };
 
@@ -307,10 +347,17 @@ export function MemoryPage({ permissions = [] }: MemoryPageProps) {
                       { title: '脱敏摘要', dataIndex: 'summary' },
                       {
                         title: '审核状态',
-                        dataIndex: 'approved',
-                        width: 120,
-                        render: (ok: boolean) =>
-                          ok ? <Tag color="green">财务已审核</Tag> : <Tag color="gold">待财务审核</Tag>,
+                        width: 145,
+                        render: (_: unknown, rec: AgentMemoryRecord) => {
+                          if (rec.status === 'NEEDS_REVERIFY') {
+                            return <Tag color="orange">制度变更待复核</Tag>;
+                          }
+                          return rec.approved && (rec.status ?? 'ACTIVE') === 'ACTIVE' ? (
+                            <Tag color="green">财务已审核</Tag>
+                          ) : (
+                            <Tag color="gold">待财务审核</Tag>
+                          );
+                        },
                       },
                       ...(canReviewCase || canDeleteCase
                         ? [
@@ -355,17 +402,50 @@ export function MemoryPage({ permissions = [] }: MemoryPageProps) {
                       dataSource={feedback}
                       locale={{ emptyText: '暂无员工分类修正反馈' }}
                       columns={[
-                        { title: '时间', dataIndex: 'createdAt', width: 180 },
-                        { title: '原推荐', dataIndex: 'recommendedCategoryId' },
-                        { title: '修正为', dataIndex: 'selectedCategoryId', render: (v) => <Tag color="green">{v}</Tag> },
-                        { title: '理由', dataIndex: 'reason' },
+                        { title: '时间', dataIndex: 'createdAt', width: 175 },
+                        { title: '原推荐', dataIndex: 'recommendedCategoryId', width: 140 },
+                        { title: '实际选择', dataIndex: 'selectedCategoryId', width: 140, render: (v) => <Tag color="green">{v}</Tag> },
+                        {
+                          title: '审核标注',
+                          dataIndex: 'outcomeStatus',
+                          width: 130,
+                          render: (st?: string) => {
+                            if (st === 'FINANCE_CONFIRMED') return <Tag color="green">财务标注正确</Tag>;
+                            if (st === 'FINANCE_REJECTED') return <Tag color="red">财务负样本</Tag>;
+                            if (st === 'EMPLOYEE_ADOPTED') return <Tag color="blue">员工已确认</Tag>;
+                            return <Tag>未知</Tag>;
+                          },
+                        },
+                        { title: '场景/理由', dataIndex: 'reason' },
                         {
                           title: '操作',
-                          width: 140,
+                          width: canReviewFeedback ? 280 : 140,
                           render: (_, fb) => (
-                            <Button size="small" onClick={() => handlePromoteFeedback(fb)}>
-                              转为 L3 待审案例
-                            </Button>
+                            <Space size={4} wrap>
+                              {canReviewFeedback && (
+                                <>
+                                  <Button
+                                    size="small"
+                                    type="primary"
+                                    ghost
+                                    onClick={() => handleReviewFeedback(fb.id, 'FINANCE_CONFIRMED')}
+                                  >
+                                    标正确
+                                  </Button>
+                                  <Button
+                                    size="small"
+                                    danger
+                                    ghost
+                                    onClick={() => handleReviewFeedback(fb.id, 'FINANCE_REJECTED')}
+                                  >
+                                    标负样本
+                                  </Button>
+                                </>
+                              )}
+                              <Button size="small" onClick={() => handlePromoteFeedback(fb)}>
+                                转 L3 待审
+                              </Button>
+                            </Space>
                           ),
                         },
                       ]}
@@ -414,32 +494,177 @@ export function MemoryPage({ permissions = [] }: MemoryPageProps) {
                     locale={{ emptyText: '暂无个人偏好（例如：常驻城市、常用差旅/打车场景说明）' }}
                     columns={[
                       { title: '偏好主题', dataIndex: 'title', width: 200 },
+                      {
+                        title: '状态',
+                        width: 130,
+                        render: (_, rec) => {
+                          if (rec.status === 'CANDIDATE') {
+                            return <Tag color="gold">待本人确认</Tag>;
+                          }
+                          if (rec.status === 'DISABLED') {
+                            return <Tag color="default">已停用</Tag>;
+                          }
+                          return <Tag color="green">已启用</Tag>;
+                        },
+                      },
                       { title: '说明', dataIndex: 'summary' },
                       {
-                        title: '关键字',
-                        dataIndex: 'tags',
-                        render: (arr: string[]) => arr.map((t) => <Tag key={t}>{t}</Tag>),
+                        title: '证据/关键字',
+                        render: (_, rec) => (
+                          <Space size={4} wrap>
+                            {typeof rec.evidenceCount === 'number' && rec.evidenceCount > 0 && (
+                              <Tag color="blue">证据 {rec.evidenceCount} 次</Tag>
+                            )}
+                            {rec.tags.map((t) => (
+                              <Tag key={t}>{t}</Tag>
+                            ))}
+                          </Space>
+                        ),
                       },
                       {
                         title: '操作',
-                        width: 80,
-                        render: (_, rec) => (
-                          <Button
-                            danger
-                            size="small"
-                            icon={<DeleteOutlined />}
-                            onClick={async () => {
-                              await api.deleteMemory(rec.id);
-                              loadAll();
-                            }}
-                          />
-                        ),
+                        width: 170,
+                        render: (_, rec) => {
+                          const isActive = (rec.status ?? 'ACTIVE') === 'ACTIVE' && rec.approved;
+                          return (
+                            <Space size={4}>
+                              {!isActive ? (
+                                <Button
+                                  size="small"
+                                  type="primary"
+                                  onClick={() => handleConfirmPersonalCandidate(rec.id, 'confirm')}
+                                >
+                                  确认启用
+                                </Button>
+                              ) : (
+                                <Button
+                                  size="small"
+                                  onClick={() => handleConfirmPersonalCandidate(rec.id, 'disable')}
+                                >
+                                  停用
+                                </Button>
+                              )}
+                              <Button
+                                danger
+                                size="small"
+                                icon={<DeleteOutlined />}
+                                onClick={async () => {
+                                  await api.deleteMemory(rec.id);
+                                  loadAll();
+                                }}
+                              />
+                            </Space>
+                          );
+                        },
                       },
                     ]}
                   />
                 </Space>
               ),
             },
+            ...(canReadQuality
+              ? [
+                  {
+                    key: 'QUALITY',
+                    label: (
+                      <Space>
+                        <BarChartOutlined />
+                        <span>质量与模型治理</span>
+                      </Space>
+                    ),
+                    children: qualityReport ? (
+                      <Space direction="vertical" style={{ width: '100%' }} size={16}>
+                        <Alert
+                          type="info"
+                          showIcon
+                          message="指标口径声明"
+                          description={`${qualityReport.feedbackSummary.financeAccuracyNote}；${qualityReport.modelGovernance.costNote}。`}
+                        />
+                        <Row gutter={[12, 12]}>
+                          <Col xs={12} md={6}>
+                            <Card size="small">
+                              <Statistic
+                                title="员工推荐采纳率（非财务正确率）"
+                                value={
+                                  qualityReport.feedbackSummary.adoptionRate !== null
+                                    ? `${(qualityReport.feedbackSummary.adoptionRate * 100).toFixed(1)}%`
+                                    : 'N/A'
+                                }
+                              />
+                            </Card>
+                          </Col>
+                          <Col xs={12} md={6}>
+                            <Card size="small">
+                              <Statistic
+                                title="财务标注正确率"
+                                value={
+                                  qualityReport.feedbackSummary.financeAccuracyRate !== null
+                                    ? `${(qualityReport.feedbackSummary.financeAccuracyRate * 100).toFixed(1)}%`
+                                    : 'N/A'
+                                }
+                              />
+                            </Card>
+                          </Col>
+                          <Col xs={12} md={6}>
+                            <Card size="small">
+                              <Statistic
+                                title="L3 待审 / 待复核案例"
+                                value={`${qualityReport.memoryGovernance.pendingDeptCases} / ${qualityReport.memoryGovernance.needsReverifyDeptCases}`}
+                              />
+                            </Card>
+                          </Col>
+                          <Col xs={12} md={6}>
+                            <Card size="small">
+                              <Statistic
+                                title="L2 已启用 / 待确认偏好"
+                                value={`${qualityReport.memoryGovernance.activePersonalPreferences} / ${qualityReport.memoryGovernance.candidatePersonalPreferences}`}
+                              />
+                            </Card>
+                          </Col>
+                          <Col xs={12} md={6}>
+                            <Card size="small">
+                              <Statistic
+                                title="模型调用总次数（成功 / 降级 / 超限）"
+                                value={`${qualityReport.modelGovernance.totalCalls} (${qualityReport.modelGovernance.successCalls}/${qualityReport.modelGovernance.fallbackCalls}/${qualityReport.modelGovernance.budgetExceededCalls})`}
+                              />
+                            </Card>
+                          </Col>
+                          <Col xs={12} md={6}>
+                            <Card size="small">
+                              <Statistic
+                                title="累计输入 / 输出 Token"
+                                value={`${qualityReport.modelGovernance.totalInputTokens} / ${qualityReport.modelGovernance.totalOutputTokens}`}
+                              />
+                            </Card>
+                          </Col>
+                          <Col xs={12} md={6}>
+                            <Card size="small">
+                              <Statistic
+                                title="平均模型延迟"
+                                value={`${qualityReport.modelGovernance.avgLatencyMs} ms`}
+                              />
+                            </Card>
+                          </Col>
+                          <Col xs={12} md={6}>
+                            <Card size="small">
+                              <Statistic
+                                title="估算成本（配置单价）"
+                                value={
+                                  qualityReport.modelGovernance.estimatedCostCny !== null
+                                    ? `¥${qualityReport.modelGovernance.estimatedCostCny.toFixed(4)}`
+                                    : 'unknown'
+                                }
+                              />
+                            </Card>
+                          </Col>
+                        </Row>
+                      </Space>
+                    ) : (
+                      <Text type="secondary">正在加载质量与模型治理聚合数据…</Text>
+                    ),
+                  },
+                ]
+              : []),
           ]}
         />
       </Card>

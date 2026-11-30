@@ -5,7 +5,10 @@ import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { ReimbursementAgentRuntime } from '@ai-reimbursement/agent-core';
+import {
+  ModelGateway,
+  ReimbursementAgentRuntime,
+} from '@ai-reimbursement/agent-core';
 import { AgentMemoryService } from '@ai-reimbursement/agent-memory';
 import { SqliteReimbursementRepository } from '@ai-reimbursement/database';
 import {
@@ -29,6 +32,7 @@ import {
 import {
   ALL_ROLES,
   AppError,
+  confirmMemoryCandidateBodySchema,
   confirmTaskBodySchema,
   createAnalysisRunBodySchema,
   createRuleBodySchema,
@@ -42,6 +46,7 @@ import {
   patchDraftBodySchema,
   patchEventsBodySchema,
   registerLegalEntitySectorEntries,
+  reviewFeedbackBodySchema,
   submitAnswersBodySchema,
   type ActorContext,
   type AuthPrincipal,
@@ -99,6 +104,7 @@ export interface AppRuntime {
   service: ReimbursementService;
   memoryService: AgentMemoryService;
   agentRuntime: ReimbursementAgentRuntime;
+  modelGateway: ModelGateway;
   queue: LocalTaskQueue;
   adapter: FenbeitongAdapter;
   dingtalkClient: DingTalkClient;
@@ -249,6 +255,21 @@ export async function createApp(
       ? 'disabled'
       : config.llmProvider;
 
+  const modelGateway = new ModelGateway(repo, () => ({
+    provider:
+      config.appEnv === 'mock' && config.llmProvider === 'disabled'
+        ? 'disabled'
+        : config.llmProvider,
+    baseUrl: config.llmBaseUrl,
+    apiKey: config.llmApiKey,
+    model: config.llmModel,
+    fetchImpl: options?.llmFetchImpl,
+    dailyCallLimitPerEmployee: config.llmDailyCallLimitPerEmployee,
+    dailyTokenLimitPerEmployee: config.llmDailyTokenLimitPerEmployee,
+    inputCostPer1kCny: config.llmInputCostPer1kCny,
+    outputCostPer1kCny: config.llmOutputCostPer1kCny,
+  }));
+
   const classifier = new ExpenseClassifier({
     provider: llmEffectiveProvider,
     baseUrl: config.llmBaseUrl,
@@ -264,8 +285,12 @@ export async function createApp(
       model: config.llmModel,
       fetchImpl: options?.llmFetchImpl,
     },
-    classifier
+    classifier,
+    modelGateway
   );
+
+  const memoryService = new AgentMemoryService(repo);
+  memoryService.ensureDefaultPolicies(DEFAULT_TENANT_ID, config.appEnv);
 
   const adapter: FenbeitongAdapter =
     config.appEnv === 'mock'
@@ -305,20 +330,27 @@ export async function createApp(
       maxFilesPerTask: config.maxFilesPerTask,
       confirmationTtlMs: config.confirmationTtlMs,
       publicFileBaseUrl: config.publicFileBaseUrl || undefined,
+      memoryLearning: config.memoryLearning !== false,
+      memoryCandidateThreshold: config.memoryCandidateThreshold ?? 3,
     },
-    aiAnalyzer
+    aiAnalyzer,
+    memoryService
   );
 
-  const memoryService = new AgentMemoryService(repo);
-  memoryService.ensureDefaultPolicies(DEFAULT_TENANT_ID, config.appEnv);
-
-  let agentRuntime = new ReimbursementAgentRuntime(repo, service, memoryService, {
-    provider: llmEffectiveProvider,
-    baseUrl: config.llmBaseUrl,
-    apiKey: config.llmApiKey,
-    model: config.llmModel,
-    fetchImpl: options?.llmFetchImpl,
-  });
+  let agentRuntime = new ReimbursementAgentRuntime(
+    repo,
+    service,
+    memoryService,
+    {
+      provider: llmEffectiveProvider,
+      baseUrl: config.llmBaseUrl,
+      apiKey: config.llmApiKey,
+      model: config.llmModel,
+      fetchImpl: options?.llmFetchImpl,
+    },
+    undefined,
+    modelGateway
+  );
 
   // 启动崩溃恢复（T13）
   await service.recoverUnfinishedTasksOnStartup();
@@ -1197,6 +1229,7 @@ export async function createApp(
       featureFlags: {
         simpleWorkbench: config.simpleWorkbench !== false,
         unifiedAnalysis: config.unifiedAnalysis !== false,
+        memoryLearning: config.memoryLearning !== false,
       },
       capabilities,
     };
@@ -1220,12 +1253,12 @@ export async function createApp(
       provider: selected.enabled ? 'openai_compatible' as const : 'disabled' as const,
       baseUrl: selected.baseUrl, apiKey: selected.apiKey, model: selected.model,
     };
+    Object.assign(config, { llmProvider: modelConfig.provider, llmBaseUrl: selected.baseUrl, llmApiKey: selected.apiKey, llmModel: selected.model });
     const nextClassifier = new ExpenseClassifier(modelConfig);
-    const nextAnalyzer = new AiReimbursementAnalyzer({ ...modelConfig, fetchImpl: options?.llmFetchImpl }, nextClassifier);
+    const nextAnalyzer = new AiReimbursementAnalyzer({ ...modelConfig, fetchImpl: options?.llmFetchImpl }, nextClassifier, modelGateway);
     service.updateModelClients(nextClassifier, nextAnalyzer);
     invoicePipeline.updateLlmConfig({ llmBaseUrl: selected.baseUrl, llmApiKey: selected.apiKey, llmModel: selected.model });
-    agentRuntime = new ReimbursementAgentRuntime(repo, service, memoryService, { ...modelConfig, fetchImpl: options?.llmFetchImpl });
-    Object.assign(config, { llmProvider: modelConfig.provider, llmBaseUrl: selected.baseUrl, llmApiKey: selected.apiKey, llmModel: selected.model });
+    agentRuntime = new ReimbursementAgentRuntime(repo, service, memoryService, { ...modelConfig, fetchImpl: options?.llmFetchImpl }, undefined, modelGateway);
     auditAction(req, principal, {
       action: 'settings:llm_update',
       objectType: 'model_settings',
@@ -1501,6 +1534,48 @@ export async function createApp(
       environment: config.appEnv,
       feedback,
     };
+  });
+
+  // M1.5.3：财务审核员人工标注分类反馈正确/错误（负样本）
+  app.post('/api/feedback/:id/review', async (req) => {
+    const { id } = req.params as { id: string };
+    const principal = requireAction(req, 'feedback:review', {
+      objectType: 'classification_feedback',
+      objectId: id,
+    });
+    const body = reviewFeedbackBodySchema.parse(req.body);
+    const existing = repo.getClassificationFeedback(id);
+    if (!existing || existing.environment !== config.appEnv) {
+      throw new AppError('NOT_FOUND', `未找到分类反馈记录: ${id}`);
+    }
+    const reviewerId =
+      principal.employeeId ?? principal.username ?? principal.dingtalkUserId ?? 'reviewer';
+    const updated = repo.reviewClassificationFeedback(id, {
+      outcomeStatus: body.outcomeStatus,
+      reasonCode: body.reasonCode ?? null,
+      reviewedBy: reviewerId,
+      reviewedAt: new Date().toISOString(),
+    });
+    auditAction(req, principal, {
+      action: 'feedback:review',
+      objectType: 'classification_feedback',
+      objectId: id,
+      result: 'ALLOWED',
+      metadata: {
+        outcomeStatus: body.outcomeStatus,
+        reasonCode: body.reasonCode ?? null,
+      },
+    });
+    return { feedback: updated };
+  });
+
+  // M1.5.3：管理质量与模型治理聚合指标（严格区分员工采纳率与财务标注正确率）
+  app.get('/api/admin/quality', async (req, reply) => {
+    const principal = requireAction(req, 'admin:quality_read', {
+      objectType: 'admin_quality_report',
+    });
+    reply.header('Cache-Control', 'no-store');
+    return service.getAdminQualityReport(principal.tenantId);
   });
 
   // 4. 报销任务与草稿核心链路
@@ -1854,6 +1929,37 @@ export async function createApp(
     return { clearedCount };
   });
 
+  // M1.5.3：员工本人确认启用或停用 L2 个人偏好候选（严格防跨人越权）
+  app.post('/api/memory/candidates/:id/confirm', async (req) => {
+    const { id } = req.params as { id: string };
+    const principal = resolvePrincipal(req);
+    const actor = resolveActor(req);
+    const body = confirmMemoryCandidateBodySchema.parse(req.body);
+    try {
+      const memory = memoryService.confirmPersonalCandidate(actor, id, body.action);
+      auditAction(req, principal, {
+        action:
+          body.action === 'confirm'
+            ? 'memory:confirm_l2_candidate'
+            : 'memory:disable_l2_candidate',
+        objectType: 'agent_memory',
+        objectId: id,
+        result: 'ALLOWED',
+        metadata: { status: memory.status },
+      });
+      return { memory };
+    } catch (err) {
+      auditAction(req, principal, {
+        action: 'memory:confirm_l2_candidate',
+        objectType: 'agent_memory',
+        objectId: id,
+        result: 'DENIED',
+        reason: err instanceof Error ? err.message : '候选操作被拒',
+      });
+      throw err;
+    }
+  });
+
   app.post('/api/memory/cases', async (req, reply) => {
     const principal = resolvePrincipal(req);
     const actor = resolveActor(req);
@@ -1884,6 +1990,8 @@ export async function createApp(
         tenantId: principal.tenantId,
         environment: principal.environment,
         allowedDepartmentIds,
+        reviewerId:
+          principal.employeeId ?? principal.username ?? principal.dingtalkUserId ?? undefined,
       });
       auditAction(req, principal, {
         action: 'memory:review_l3',
@@ -2260,6 +2368,7 @@ export async function createApp(
     get agentRuntime() {
       return agentRuntime;
     },
+    modelGateway,
     queue,
     adapter,
     dingtalkClient,

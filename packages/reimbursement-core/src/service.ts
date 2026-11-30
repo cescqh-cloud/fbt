@@ -1,5 +1,8 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { matchVoucherCitations } from '@ai-reimbursement/agent-memory';
+import {
+  AgentMemoryService,
+  matchVoucherCitations,
+} from '@ai-reimbursement/agent-memory';
 import type { ReimbursementRepository } from '@ai-reimbursement/database';
 import {
   AiReimbursementAnalyzer,
@@ -29,6 +32,7 @@ import {
   DEFAULT_POLICY_VERSION,
   DEFAULT_SCHEMA_VERSION,
   extractCategorySector,
+  filterCategoriesByLegalEntityProfile,
   isAppError,
   isValidMoney,
   maskString,
@@ -37,15 +41,18 @@ import {
   resolveLegalEntitySectorProfile,
   sumMoney,
   type ActorContext,
+  type AdminQualityReport,
   type AiAnalysisReport,
   type AnalysisRunRecord,
   type AnalysisSuggestedPatch,
   type ApiCallLogRecord,
+  type ClassificationFeedback,
   type ClassificationRecommendation,
   type ConfirmationPreview,
   type DuplicateCheckResult,
   type EmployeeProfile,
   type Environment,
+  type EvidenceScoringResult,
   type ExpenseItem,
   type Invoice,
   type InvoiceFileRecord,
@@ -71,6 +78,7 @@ import {
 import {
   buildEventGroupCandidates,
   buildUnifiedReview,
+  scoreExpenseItemCandidates,
   validateAndNormalizeUserEvents,
 } from './orchestration/index.js';
 
@@ -82,6 +90,10 @@ export interface ReimbursementServiceOptions {
   confirmationTtlMs?: number;
   /** 可选：对外公网 HTTPS 基础域名，配置后为分贝通 ocr_sync 签发一次性短时原件 URL (source_type=1) */
   publicFileBaseUrl?: string;
+  /** M1.5.3 功能开关：是否启用反馈候选学习（关闭后仅记录反馈，不生成 L2 候选） */
+  memoryLearning?: boolean;
+  /** M1.5.3：生成 L2 个人偏好候选的重复确认次数阈值（默认 3） */
+  memoryCandidateThreshold?: number;
 }
 
 export interface TaskDetailResponse {
@@ -209,6 +221,7 @@ export class ReimbursementService {
     }
   >();
   private aiAnalyzer: AiReimbursementAnalyzer;
+  private memoryService?: AgentMemoryService;
 
   constructor(
     private readonly repo: ReimbursementRepository,
@@ -218,10 +231,16 @@ export class ReimbursementService {
     private readonly adapter: FenbeitongAdapter,
     private readonly queue: TaskQueue,
     private readonly options: ReimbursementServiceOptions,
-    aiAnalyzer?: AiReimbursementAnalyzer
+    aiAnalyzer?: AiReimbursementAnalyzer,
+    memoryService?: AgentMemoryService
   ) {
     this.aiAnalyzer =
       aiAnalyzer ?? new AiReimbursementAnalyzer({ provider: 'disabled' }, classifier);
+    this.memoryService = memoryService;
+  }
+
+  setMemoryService(memoryService: AgentMemoryService): void {
+    this.memoryService = memoryService;
   }
 
   updateModelClients(classifier: ExpenseClassifier, analyzer: AiReimbursementAnalyzer): void {
@@ -2217,6 +2236,9 @@ export class ReimbursementService {
       formSchemas,
       rules,
       applicablePolicies: validationForAi.policyCitations ?? [],
+      actor,
+      taskId,
+      promptVersion: 'ai-analyzer-v1.5.3',
     });
 
     this.repo.insertApiCallLog({
@@ -2509,25 +2531,71 @@ export class ReimbursementService {
           }
         }
 
-        // 记录分类修正反馈
+        // 记录分类修正/采纳反馈（M1.5.3 扩展字段 + dedupeKey 去重 + L2 候选评估）
         const rec = prevRecs.find((r) => r.itemId === item.id);
         const prevItem = draft.items.find((d) => d.id === item.id);
-        if (
-          item.categoryId &&
-          item.categoryId !== (prevItem?.categoryId ?? rec?.recommendedCategoryId)
-        ) {
-          this.repo.insertClassificationFeedback({
+        const recommendedCat = rec?.recommendedCategoryId ?? prevItem?.categoryId ?? null;
+        const categoryChanged = Boolean(
+          item.categoryId && item.categoryId !== recommendedCat
+        );
+        const employeeAdoptedRec = Boolean(
+          item.categoryId && rec?.recommendedCategoryId && item.categoryId === rec.recommendedCategoryId
+        );
+
+        if (item.categoryId && (categoryChanged || employeeAdoptedRec)) {
+          const matchedEvent = (draft.events ?? []).find((ev) =>
+            ev.itemIds.includes(item.id)
+          );
+          const eventId = matchedEvent?.id ?? null;
+          const scenarioText =
+            item.purpose?.trim() ||
+            input.purpose?.trim() ||
+            draft.purpose?.trim() ||
+            matchedEvent?.scenario ||
+            null;
+          const candidateList = [
+            ...new Set(
+              [rec?.recommendedCategoryId, ...(rec?.alternatives ?? [])].filter(
+                (v): v is string => Boolean(v)
+              )
+            ),
+          ];
+          const fbRecord: ClassificationFeedback = {
             id: `FB-${randomUUID().slice(0, 10).toUpperCase()}`,
             taskId,
             itemId: item.id,
             environment: this.options.environment,
             employeeId: employee.employeeId,
-            recommendedCategoryId: rec?.recommendedCategoryId ?? prevItem?.categoryId ?? null,
+            recommendedCategoryId: recommendedCat,
             selectedCategoryId: item.categoryId,
-            reason: item.categoryChangeReason || '员工人工修正费用类别',
+            reason:
+              item.categoryChangeReason ||
+              (categoryChanged ? '员工人工修正费用类别' : '员工确认采纳推荐费用类别'),
             policyVersion: draft.policyVersion,
             createdAt: new Date().toISOString(),
-          });
+            candidates: candidateList,
+            evidence: rec?.reason ? [rec.reason] : [],
+            modelVersion: this.aiAnalyzer.getStatus().model,
+            promptVersion: 'ai-analyzer-v1.5.3',
+            outcomeStatus: 'EMPLOYEE_ADOPTED',
+            reasonCode: categoryChanged ? 'EMPLOYEE_MODIFIED' : 'ADOPTED_RECOMMENDATION',
+            scenario: scenarioText,
+            eventId,
+            revision: draft.revision,
+            dedupeKey: `FB:${taskId}:${item.id}:r${draft.revision}:${eventId ?? 'none'}`,
+          };
+          this.repo.insertClassificationFeedback(fbRecord);
+
+          // 学习闭环：仅在 MEMORY_LEARNING 开启时评估是否生成待本人确认的 L2 偏好候选
+          if (this.memoryService && this.options.memoryLearning !== false) {
+            const categoryNameMap = new Map(allCategories.map((c) => [c.id, c.name]));
+            this.memoryService.recordFeedbackAndEvaluateCandidate(actor, fbRecord, {
+              memoryLearningEnabled: true,
+              threshold: this.options.memoryCandidateThreshold ?? 3,
+              allowedCategoryIds,
+              categoryNameMap,
+            });
+          }
         }
 
         return {
@@ -3086,25 +3154,165 @@ export class ReimbursementService {
         null;
 
       if (baseDraft.items.length > 0 && invoices.length > 0) {
-        modelTraceId = `ANA-${randomUUID().slice(0, 10)}`;
-        analysisResult = await this.aiAnalyzer.analyze({
-          taskPurpose: baseDraft.purpose,
-          items: baseDraft.items,
-          invoices,
-          dialogueHistory: history.map((m) => ({ role: m.role, content: m.content })),
-          latestUserMessage: effectiveNote || undefined,
-          employee,
-          legalEntityId: baseDraft.actor.legalEntityId,
+        // M1.5.3 确定性证据评分 + 规则优先路由：
+        // 先硬过滤授权类别与板块，再结合发票关键词、事由、规则/制度、已确认记忆与财务负样本评分
+        const sectorProfile = resolveLegalEntitySectorProfile({
           legalEntityName: selectedOrg?.legalEntityName ?? employee.legalEntityName,
-          legalEntityTaxNumber: selectedOrg?.taxNumber ?? null,
-          categories,
-          formSchemas,
-          rules,
-          applicablePolicies: preValidation.policyCitations ?? [],
+          taxNumber: selectedOrg?.taxNumber ?? invoices[0]?.buyerTaxNumber,
         });
-        sources.add(
-          analysisResult.report.engine === 'llm' ? 'llm_assistant' : 'rule_fallback'
+        const sectorAllowedCategories = filterCategoriesByLegalEntityProfile(
+          allowedCategories,
+          sectorProfile
         );
+        const feedbackHistory = this.repo.listClassificationFeedback(
+          this.options.environment,
+          200
+        );
+        const querySeed = [
+          baseDraft.purpose,
+          effectiveNote,
+          ...invoices.map((inv) => `${inv.goodsName ?? ''} ${inv.sellerName ?? ''}`),
+        ]
+          .filter(Boolean)
+          .join(' ');
+        const similarMemories = this.memoryService
+          ? this.memoryService.searchSimilarCases(
+              actor,
+              employee.departmentId,
+              querySeed,
+              5,
+              { legalEntityId: baseDraft.actor.legalEntityId }
+            )
+          : { personalPreferences: [], approvedDeptCases: [], precedenceNotice: '' };
+
+        const scoringResults: EvidenceScoringResult[] = baseDraft.items.map((item) =>
+          scoreExpenseItemCandidates({
+            item,
+            invoices,
+            taskPurpose: baseDraft.purpose,
+            scenario: scenario || null,
+            dialogueText: effectiveNote || null,
+            allowedCategories: sectorAllowedCategories,
+            rules,
+            policyCitations: preValidation.policyCitations ?? [],
+            approvedDeptCases: similarMemories.approvedDeptCases,
+            activePersonalPrefs: similarMemories.personalPreferences,
+            feedbackHistory,
+            departmentId: employee.departmentId,
+          })
+        );
+        sources.add('evidence_scoring');
+        if (similarMemories.approvedDeptCases.length > 0) sources.add('memory_l3');
+        if (similarMemories.personalPreferences.length > 0) sources.add('memory_l2');
+
+        // 规则优先路由：全部明细均为高确定性 AUTO_DRAFT（>=90 且分差足够且无关键冲突）且无新自然语言说明 -> 直接跳过 LLM（0 Token）
+        const allAutoRuleResolved =
+          !userNote &&
+          scoringResults.length > 0 &&
+          scoringResults.every(
+            (sr) =>
+              sr.decision === 'AUTO_DRAFT' &&
+              !sr.requiresLlmDisambiguation &&
+              Boolean(sr.topCategoryId)
+          );
+
+        if (allAutoRuleResolved) {
+          sources.add('rule_first_zero_llm');
+          const catMap = new Map(sectorAllowedCategories.map((c) => [c.id, c]));
+          const itemPatches = scoringResults.map((sr) => {
+            const item = baseDraft.items.find((it) => it.id === sr.itemId)!;
+            const top = sr.candidates[0];
+            const alts = sr.candidates
+              .slice(1, 3)
+              .filter((c) => c.score > 0)
+              .map((c) => c.categoryId);
+            const missingFields = computeMissingFormFields(
+              sr.topCategoryId,
+              item.fields,
+              formSchemas
+            );
+            const evidenceText = top?.evidence.join('；') || '命中确定性规则与证据评分';
+            return {
+              itemId: sr.itemId,
+              recommendedCategoryId: sr.topCategoryId,
+              alternatives: alts,
+              purpose: null,
+              extractedFields: {},
+              reason: `[规则优先·证据分 ${sr.topScore}/100] ${evidenceText}`,
+              missingFields,
+              needsReview: true,
+              question: null,
+            };
+          });
+          const recommendations: ClassificationRecommendation[] = itemPatches.map((p) => ({
+            itemId: p.itemId,
+            recommendedCategoryId: p.recommendedCategoryId,
+            alternatives: p.alternatives,
+            reason: p.reason,
+            missingFields: p.missingFields,
+            question: p.question,
+            needsReview: true,
+            source: 'rule',
+            ruleVersion: baseDraft.policyVersion || DEFAULT_POLICY_VERSION,
+          }));
+          const summaryCats = itemPatches
+            .map((p) => catMap.get(p.recommendedCategoryId ?? '')?.name ?? p.recommendedCategoryId)
+            .filter(Boolean)
+            .join('、');
+          const requiredAttachments = [
+            ...new Set(
+              (preValidation.policyCitations ?? []).flatMap(
+                (c) => c.requiredAttachments ?? []
+              )
+            ),
+          ];
+          analysisResult = {
+            report: {
+              engine: 'rule_fallback',
+              model: null,
+              summary: `确定性规则与多维证据评分高置信直出（已跳过大模型调用，0 Token）：推荐类别【${summaryCats}】`,
+              suggestedDraftPurpose: effectiveNote || null,
+              riskAlerts: [],
+              followUpQuestions: [],
+              citations: preValidation.policyCitations ?? [],
+              requiredAttachments,
+              fallbackReason: null,
+              analyzedAt: new Date().toISOString(),
+            },
+            assistantReply: `已通过确定性规则与多维证据评分完成分类建议（${summaryCats}），无需额外大模型调用。请核对后由您本人确认提交。`,
+            draftPurpose: effectiveNote || null,
+            itemPatches,
+            recommendations,
+            extractedFieldsSummary: {},
+            modelTraceId: null,
+          };
+        } else {
+          modelTraceId = `ANA-${randomUUID().slice(0, 10)}`;
+          analysisResult = await this.aiAnalyzer.analyze({
+            taskPurpose: baseDraft.purpose,
+            items: baseDraft.items,
+            invoices,
+            dialogueHistory: history.map((m) => ({ role: m.role, content: m.content })),
+            latestUserMessage: effectiveNote || undefined,
+            employee,
+            legalEntityId: baseDraft.actor.legalEntityId,
+            legalEntityName: selectedOrg?.legalEntityName ?? employee.legalEntityName,
+            legalEntityTaxNumber: selectedOrg?.taxNumber ?? null,
+            categories,
+            formSchemas,
+            rules,
+            applicablePolicies: preValidation.policyCitations ?? [],
+            actor,
+            taskId,
+            promptVersion: 'ai-analyzer-v1.5.3',
+          });
+          if (analysisResult.modelTraceId) {
+            modelTraceId = analysisResult.modelTraceId;
+          }
+          sources.add(
+            analysisResult.report.engine === 'llm' ? 'llm_assistant' : 'rule_fallback'
+          );
+        }
       }
 
       // 测试钩子：允许验证分析执行期间用户并发编辑草稿时，过期结果必须被丢弃
@@ -4970,6 +5178,148 @@ export class ReimbursementService {
         `任务当前状态为 ${task.status}，草稿已锁定不可编辑`
       );
     }
+  }
+
+  /**
+   * M1.5.3：聚合质量、记忆治理与模型用量管理报告（供财务审核员/制度管理员/系统管理员查看）。
+   * 严格区分「员工采纳率」与「财务审核正确率」（无真实财务标注时正确率明确返回 null 并标 N/A）。
+   */
+  public getAdminQualityReport(tenantId: string): AdminQualityReport {
+    const env = this.options.environment;
+    const feedbacks = this.repo.listClassificationFeedback(env, 2000);
+
+    let employeeAdoptedCount = 0;
+    let employeeModifiedCount = 0;
+    let financeConfirmedCount = 0;
+    let financeRejectedCount = 0;
+    let unknownAuditCount = 0;
+
+    for (const fb of feedbacks) {
+      const hasRec = Boolean(fb.recommendedCategoryId);
+      if (hasRec && fb.selectedCategoryId === fb.recommendedCategoryId) {
+        employeeAdoptedCount += 1;
+      } else {
+        employeeModifiedCount += 1;
+      }
+
+      if (fb.outcomeStatus === 'FINANCE_CONFIRMED') {
+        financeConfirmedCount += 1;
+      } else if (fb.outcomeStatus === 'FINANCE_REJECTED') {
+        financeRejectedCount += 1;
+      } else {
+        unknownAuditCount += 1;
+      }
+    }
+
+    const totalConfirmedDecisions = employeeAdoptedCount + employeeModifiedCount;
+    const adoptionRate =
+      totalConfirmedDecisions > 0
+        ? Number((employeeAdoptedCount / totalConfirmedDecisions).toFixed(4))
+        : null;
+
+    const financeReviewedTotal = financeConfirmedCount + financeRejectedCount;
+    const financeAccuracyRate =
+      financeReviewedTotal > 0
+        ? Number((financeConfirmedCount / financeReviewedTotal).toFixed(4))
+        : null;
+    const financeAccuracyNote =
+      financeReviewedTotal > 0
+        ? `基于 ${financeReviewedTotal} 条人工财务审核标注统计（正确 ${financeConfirmedCount} / 错误 ${financeRejectedCount}）`
+        : 'N/A（尚无财务人工审核标注记录；严禁以员工采纳率替代财务正确率）';
+
+    const policies = this.repo.listAgentMemories({
+      tenantId,
+      environment: env,
+      layer: 'L4_POLICY',
+      limit: 500,
+    });
+    const deptCases = this.repo.listAgentMemories({
+      tenantId,
+      environment: env,
+      layer: 'L3_DEPT_CASE',
+      limit: 1000,
+    });
+    const personalMems = this.repo.listAgentMemories({
+      tenantId,
+      environment: env,
+      layer: 'L2_PERSONAL',
+      limit: 2000,
+    });
+
+    const usages = this.repo.listModelUsage({
+      tenantId,
+      environment: env,
+      limit: 2000,
+    });
+
+    let successCalls = 0;
+    let fallbackCalls = 0;
+    let budgetExceededCalls = 0;
+    let errorCalls = 0;
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+    let totalCachedTokens = 0;
+    let totalLatency = 0;
+    let knownCostSum = 0;
+    let knownCostRecords = 0;
+
+    for (const u of usages) {
+      if (u.status === 'SUCCESS') successCalls += 1;
+      else if (u.status === 'FALLBACK') fallbackCalls += 1;
+      else if (u.status === 'BUDGET_EXCEEDED') budgetExceededCalls += 1;
+      else errorCalls += 1;
+
+      totalInputTokens += u.inputTokens ?? 0;
+      totalOutputTokens += u.outputTokens ?? 0;
+      totalCachedTokens += u.cachedTokens ?? 0;
+      totalLatency += u.latencyMs ?? 0;
+      if (u.costEstimateSource === 'configured_rate' && u.costEstimateCny !== null) {
+        knownCostSum += u.costEstimateCny;
+        knownCostRecords += 1;
+      }
+    }
+
+    return {
+      environment: env,
+      generatedAt: new Date().toISOString(),
+      feedbackSummary: {
+        totalFeedback: feedbacks.length,
+        employeeAdoptedCount,
+        employeeModifiedCount,
+        financeConfirmedCount,
+        financeRejectedCount,
+        unknownAuditCount,
+        adoptionRate,
+        financeAccuracyRate,
+        financeAccuracyNote,
+      },
+      memoryGovernance: {
+        activePolicies: policies.filter((m) => (m.status ?? 'ACTIVE') === 'ACTIVE' && m.approved).length,
+        approvedDeptCases: deptCases.filter((m) => (m.status ?? 'ACTIVE') === 'ACTIVE' && m.approved).length,
+        pendingDeptCases: deptCases.filter((m) => !m.approved && (m.status ?? 'CANDIDATE') === 'CANDIDATE').length,
+        needsReverifyDeptCases: deptCases.filter((m) => m.status === 'NEEDS_REVERIFY').length,
+        activePersonalPreferences: personalMems.filter((m) => (m.status ?? 'ACTIVE') === 'ACTIVE' && m.approved).length,
+        candidatePersonalPreferences: personalMems.filter((m) => m.status === 'CANDIDATE').length,
+      },
+      modelGovernance: {
+        totalCalls: usages.length,
+        successCalls,
+        fallbackCalls,
+        budgetExceededCalls,
+        errorCalls,
+        totalInputTokens,
+        totalOutputTokens,
+        totalCachedTokens,
+        estimatedCostCny:
+          knownCostRecords > 0 ? Number(knownCostSum.toFixed(6)) : null,
+        costNote:
+          knownCostRecords > 0
+            ? `依据配置的模型单价估算（覆盖 ${knownCostRecords}/${usages.length} 条记录，非账单实测成本）`
+            : '未配置模型估算单价（LLM_INPUT_COST_PER_1K_CNY / LLM_OUTPUT_COST_PER_1K_CNY），成本标为 unknown',
+        avgLatencyMs:
+          usages.length > 0 ? Math.round(totalLatency / usages.length) : 0,
+      },
+    };
   }
 
   public getMockAdapterForTesting(): MockFenbeitongAdapter | null {

@@ -1,9 +1,11 @@
 import { z } from 'zod';
 import {
   DEFAULT_POLICY_VERSION,
+  DEFAULT_TENANT_ID,
   filterCategoriesByLegalEntityProfile,
   maskString,
   resolveLegalEntitySectorProfile,
+  type ActorContext,
   type AiAnalysisReport,
   type AiRiskAlert,
   type ClassificationRecommendation,
@@ -13,6 +15,7 @@ import {
   type ExpenseItem,
   type FormSchema,
   type Invoice,
+  type ModelGatewayInterface,
   type PolicyCitation,
 } from '@ai-reimbursement/shared';
 import {
@@ -42,6 +45,10 @@ export interface AiAnalyzeInput {
   formSchemas: FormSchema[];
   rules: ClassificationRule[];
   applicablePolicies?: PolicyCitation[];
+  /** M1.5.3：用于共用 ModelGateway 统计员工/租户/任务维度的 Token 与成本治理 */
+  actor?: ActorContext;
+  taskId?: string | null;
+  promptVersion?: string;
 }
 
 export interface AiItemPatch {
@@ -63,6 +70,7 @@ export interface AiAnalyzeOutput {
   itemPatches: AiItemPatch[];
   recommendations: ClassificationRecommendation[];
   extractedFieldsSummary: Record<string, unknown>;
+  modelTraceId?: string | null;
 }
 
 const aiItemUpdateSchema = z.object({
@@ -116,13 +124,17 @@ export class AiReimbursementAnalyzer {
 
   constructor(
     private readonly config: AiAnalyzerConfig,
-    private readonly ruleClassifier: ExpenseClassifier
+    private readonly ruleClassifier: ExpenseClassifier,
+    private readonly modelGateway?: ModelGatewayInterface
   ) {
     this.fetchFn = config.fetchImpl ?? fetch;
     this.timeoutMs = config.timeoutMs ?? 25_000;
   }
 
   isLlmReady(): boolean {
+    if (this.modelGateway) {
+      return this.modelGateway.isReady();
+    }
     if (this.config.provider !== 'openai_compatible') return false;
     if (!this.config.baseUrl?.trim() || !this.config.model?.trim()) return false;
     // 本机 Ollama / vLLM 等端点允许省略 API Key，非本机端点必须配置 API Key
@@ -132,17 +144,32 @@ export class AiReimbursementAnalyzer {
 
   getStatus() {
     const ready = this.isLlmReady();
-    const local = isLocalEndpoint(this.config.baseUrl);
+    const model = this.modelGateway
+      ? this.modelGateway.getModelName()
+      : ready
+        ? this.config.model ?? null
+        : null;
+    const provider = this.modelGateway
+      ? this.modelGateway.getProviderName()
+      : this.config.provider;
+    const endpointType = this.modelGateway
+      ? this.modelGateway.getEndpointType()
+      : ready
+        ? isLocalEndpoint(this.config.baseUrl)
+          ? 'local_loopback'
+          : 'external_or_intranet'
+        : 'none';
+    const local = endpointType === 'local_loopback';
     return {
-      provider: this.config.provider,
+      provider,
       ready,
-      model: ready ? this.config.model ?? null : null,
-      endpointType: ready ? (local ? 'local_loopback' : 'external_or_intranet') : 'none',
+      model,
+      endpointType,
       note:
-        this.config.provider === 'disabled'
+        provider === 'disabled'
           ? '当前未启用 AI 对话分析模型（LLM_PROVIDER=disabled），使用确定性规则引擎兜底'
           : ready
-            ? `已启用 AI 综合分析引擎（${this.config.model}，${local ? '连接服务器本机接口，是否转发云端取决于接口服务' : '已启用票号/税号脱敏保护'}）`
+            ? `已启用 AI 综合分析引擎（${model}，${local ? '连接服务器本机接口，是否转发云端取决于接口服务' : '已启用票号/税号脱敏保护'}）`
             : 'LLM_PROVIDER=openai_compatible 但缺少 LLM_BASE_URL / LLM_MODEL（或远程 API Key），已自动降级为规则引擎',
     };
   }
@@ -260,42 +287,76 @@ export class AiReimbursementAnalyzer {
       '{"summary":"整体中文分析结论（含规范依据编号）","draftPurpose":"提炼后的规范报销事由或null","itemUpdates":[{"itemId":"...","recommendedCategoryId":"合法类别ID或null","alternatives":["..."],"purpose":"该明细用途或null","extractedFields":{},"reason":"分类与归因理由（含[依据 VCH-xxx]与必附材料提醒）","needsReview":true,"question":"针对该明细的追问或null"}],"riskAlerts":[{"severity":"warning或info","title":"风控/初审标题","detail":"具体说明（含规范依据）"}],"followUpQuestions":["面向员工的补充追问"],"assistantReply":"自然、专业、简洁的中文回复（列出分类依据与后端必附材料）"}',
     ].join('\n');
 
-    const endpoint = `${this.config.baseUrl!.replace(/\/$/, '')}/chat/completions`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    let content: string | null = null;
+    let modelTraceId: string | null = null;
+    let usedModel: string | null = this.config.model ?? null;
 
-    let res: Response;
-    try {
-      res = await this.fetchFn(endpoint, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.config.apiKey?.trim() || 'local-ollama'}`,
-        },
-        body: JSON.stringify({
-          model: this.config.model,
-          temperature: 0.1,
-          reasoning_effort: 'low',
-          response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: JSON.stringify(sanitizedContext) },
-          ],
-        }),
+    if (this.modelGateway) {
+      const effectiveActor: ActorContext = input.actor ?? {
+        tenantId: DEFAULT_TENANT_ID,
+        employeeId: input.employee.employeeId,
+        organizationId: input.employee.organizationId,
+        legalEntityId: input.legalEntityId,
+        environment: 'mock',
+      };
+      const gwRes = await this.modelGateway.chatCompletion({
+        actor: effectiveActor,
+        taskId: input.taskId ?? null,
+        promptVersion: input.promptVersion ?? 'ai-analyzer-v1.5.3',
+        temperature: 0.1,
+        reasoningEffort: 'low',
+        responseFormat: { type: 'json_object' },
+        timeoutMs: this.timeoutMs,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: JSON.stringify(sanitizedContext) },
+        ],
       });
-    } finally {
-      clearTimeout(timer);
+      modelTraceId = gwRes.traceId;
+      usedModel = gwRes.model ?? usedModel;
+      if (!gwRes.ok) {
+        throw new Error(gwRes.fallbackReason || `模型网关异常(${gwRes.status})`);
+      }
+      content = gwRes.content;
+    } else {
+      const endpoint = `${this.config.baseUrl!.replace(/\/$/, '')}/chat/completions`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
+      let res: Response;
+      try {
+        res = await this.fetchFn(endpoint, {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${this.config.apiKey?.trim() || 'local-ollama'}`,
+          },
+          body: JSON.stringify({
+            model: this.config.model,
+            temperature: 0.1,
+            reasoning_effort: 'low',
+            response_format: { type: 'json_object' },
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: JSON.stringify(sanitizedContext) },
+            ],
+          }),
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+
+      const rawBody = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      content = rawBody.choices?.[0]?.message?.content ?? null;
     }
 
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
-    }
-
-    const rawBody = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const content = rawBody.choices?.[0]?.message?.content;
     if (!content) {
       throw new Error('模型响应内容为空');
     }
@@ -420,7 +481,7 @@ export class AiReimbursementAnalyzer {
     return {
       report: {
         engine: 'llm',
-        model: this.config.model ?? null,
+        model: usedModel,
         summary: parsed.summary,
         suggestedDraftPurpose: parsed.draftPurpose,
         riskAlerts,
@@ -435,6 +496,7 @@ export class AiReimbursementAnalyzer {
       itemPatches,
       recommendations,
       extractedFieldsSummary,
+      modelTraceId,
     };
   }
 
