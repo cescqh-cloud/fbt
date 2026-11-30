@@ -444,4 +444,78 @@ export interface ReimbursementTaskRecord {
   totalAmount?: Money | null;
   /** 发票数量 */
   invoiceCount?: number;
+  /** 已产生外部写入的任务归档隐藏时间（保留核对凭证与审计追踪，不物理销毁） */
+  archivedAt?: string | null;
+}
+
+export type Role =
+  | 'EMPLOYEE'
+  | 'FINANCE_REVIEWER'
+  | 'POLICY_ADMIN'
+  | 'SYSTEM_ADMIN'
+  | 'DEV_OPERATOR';
+
+export const ALL_ROLES: readonly Role[] = [
+  'EMPLOYEE',
+  'FINANCE_REVIEWER',
+  'POLICY_ADMIN',
+  'SYSTEM_ADMIN',
+  'DEV_OPERATOR',
+] as const;
+
+export type PrincipalAuthType = 'dingtalk' | 'password' | 'mock_open';
+
+export interface PrincipalScope {
+  legalEntityIds: string[];
+  departmentIds: string[];
+  allEntities?: boolean;
+}
+
+export interface AuthPrincipal {
+  tenantId: string;
+  environment: Environment;
+  employeeId: string | null;
+  username: string | null;
+  dingtalkUserId: string | null;
+  displayName: string | null;
+  roles: Role[];
+  scope: PrincipalScope;
+  sessionId: string | null;
+  authType: PrincipalAuthType;
+}
+
+export type RoleGrantSubjectType = 'employee' | 'username' | 'dingtalk_user';
+
+export interface RoleGrantRecord {
+  id: string;
+  tenantId: string;
+  environment: Environment;
+  subjectType: RoleGrantSubjectType;
+  subjectId: string;
+  role: Role;
+  scope: PrincipalScope;
+  grantedBy: string;
+  revokedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AuditResult = 'ALLOWED' | 'DENIED' | 'ERROR';
+
+export interface AuditEventRecord {
+  id: string;
+  traceId: string;
+  tenantId: string;
+  environment: Environment;
+  actorId: string;
+  actorRoles: Role[];
+  scope: PrincipalScope | null;
+  action: string;
+  objectType: string;
+  objectId: string | null;
+  objectVersion: string | null;
+  result: AuditResult;
+  reason: string | null;
+  metadata: Record<string, unknown> | null;
+  createdAt: string;
 }

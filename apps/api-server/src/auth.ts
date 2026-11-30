@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 
 export const SESSION_COOKIE_NAME = 'ai_reimb_session';
 export const SESSION_TTL_SECONDS = 12 * 3600; // 12 小时
 
 export interface AuthSession {
+  sessionId?: string;
   authType: 'dingtalk' | 'password';
   username?: string;
   employeeId?: string;
@@ -13,6 +14,10 @@ export interface AuthSession {
   displayName?: string;
   isAdmin: boolean;
   exp: number; // unix epoch seconds
+}
+
+export function generateSessionId(): string {
+  return `SID-${randomUUID()}`;
 }
 
 function constantTimeEquals(a: string, b: string): boolean {
@@ -75,12 +80,18 @@ export function parseCookieHeader(cookieHeader: string | undefined): Record<stri
   return out;
 }
 
-export function buildSetSessionCookieHeader(token: string, maxAgeSeconds = SESSION_TTL_SECONDS): string {
-  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}`;
+export function buildSetSessionCookieHeader(
+  token: string,
+  maxAgeSeconds = SESSION_TTL_SECONDS,
+  options?: { secure?: boolean }
+): string {
+  const securePart = options?.secure ? '; Secure' : '';
+  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax${securePart}; Max-Age=${maxAgeSeconds}`;
 }
 
-export function buildClearSessionCookieHeader(): string {
-  return `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+export function buildClearSessionCookieHeader(options?: { secure?: boolean }): string {
+  const securePart = options?.secure ? '; Secure' : '';
+  return `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax${securePart}; Max-Age=0`;
 }
 
 /**
