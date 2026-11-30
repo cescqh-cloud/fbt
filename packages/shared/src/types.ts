@@ -305,6 +305,15 @@ export interface AiAnalysisReport {
 
 export type MemoryLayer = 'L1_TASK' | 'L2_PERSONAL' | 'L3_DEPT_CASE' | 'L4_POLICY';
 
+export type MemoryStatus = 'CANDIDATE' | 'ACTIVE' | 'DISABLED' | 'NEEDS_REVERIFY';
+
+export interface MemoryScope {
+  legalEntityId?: string | null;
+  sector?: string | null;
+  departmentId?: string | null;
+  categoryId?: string | null;
+}
+
 export interface AgentMemoryRecord {
   id: string;
   tenantId: string;
@@ -320,6 +329,19 @@ export interface AgentMemoryRecord {
   approved: boolean;
   createdAt: string;
   updatedAt: string;
+  // M1.5.3：记忆治理与生命周期元数据（向后兼容旧记录）
+  status?: MemoryStatus;
+  scope?: MemoryScope | null;
+  sourceType?: 'manual' | 'feedback_candidate' | 'policy_seed' | 'finance_review' | null;
+  sourceId?: string | null;
+  evidenceCount?: number;
+  lastUsedAt?: string | null;
+  lastConfirmedAt?: string | null;
+  expiresAt?: string | null;
+  reviewerId?: string | null;
+  revision?: number;
+  validFrom?: string | null;
+  validTo?: string | null;
 }
 
 export interface AgentToolTraceItem {
@@ -367,6 +389,12 @@ export interface ClassificationRule {
   updatedAt: string;
 }
 
+export type FeedbackOutcomeStatus =
+  | 'EMPLOYEE_ADOPTED'
+  | 'FINANCE_CONFIRMED'
+  | 'FINANCE_REJECTED'
+  | 'UNKNOWN';
+
 export interface ClassificationFeedback {
   id: string;
   taskId: string;
@@ -378,6 +406,19 @@ export interface ClassificationFeedback {
   reason: string;
   policyVersion: string;
   createdAt: string;
+  // M1.5.3：扩展反馈学习字段（不覆盖原表历史记录）
+  candidates?: string[];
+  evidence?: string[];
+  modelVersion?: string | null;
+  promptVersion?: string | null;
+  outcomeStatus?: FeedbackOutcomeStatus;
+  reasonCode?: string | null;
+  scenario?: string | null;
+  eventId?: string | null;
+  revision?: number | null;
+  dedupeKey?: string | null;
+  reviewedBy?: string | null;
+  reviewedAt?: string | null;
 }
 
 export type CapabilityStatus = 'VERIFIED' | 'UNVERIFIED' | 'UNSUPPORTED' | 'MOCK_ONLY';
@@ -682,4 +723,106 @@ export interface UnifiedReviewResponse {
   unverifiedScopes: string[];
   latestAnalysisRunId: string | null;
   summary: string;
+}
+
+// ===== M1.5.3：证据评分、ModelGateway 用量统计与管理质量聚合契约 =====
+
+export type EvidenceRoutingDecision =
+  | 'AUTO_DRAFT'
+  | 'RECOMMEND_AND_CONFIRM'
+  | 'MANUAL_SELECT';
+
+export interface CategoryEvidenceCandidate {
+  categoryId: string;
+  categoryName: string;
+  /** 证据强度排序分（0–100，非统计概率） */
+  score: number;
+  breakdown: {
+    invoiceKeywordScore: number; // 0–25
+    purposeScenarioScore: number; // 0–30
+    rulePolicyScore: number; // 0–25
+    historyCaseScore: number; // 0–20（负样本可扣分）
+  };
+  evidence: string[];
+  rejectedReasons: string[];
+}
+
+export interface EvidenceScoringResult {
+  itemId: string;
+  decision: EvidenceRoutingDecision;
+  topCategoryId: string | null;
+  topScore: number;
+  runnerUpMargin: number;
+  requiresLlmDisambiguation: boolean;
+  hasCriticalConflict: boolean;
+  conflictReason: string | null;
+  candidates: CategoryEvidenceCandidate[];
+  scoreSemanticsNote: string;
+}
+
+export type ModelUsageStatus =
+  | 'SUCCESS'
+  | 'FALLBACK'
+  | 'BUDGET_EXCEEDED'
+  | 'TIMEOUT'
+  | 'ERROR';
+
+export interface ModelUsageRecord {
+  id: string;
+  tenantId: string;
+  environment: Environment;
+  employeeId: string;
+  taskId: string | null;
+  traceId: string;
+  model: string;
+  provider: string;
+  promptVersion: string;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedTokens: number | null;
+  tokenUsageSource: 'provider' | 'estimated' | 'unknown';
+  latencyMs: number;
+  status: ModelUsageStatus;
+  costEstimateCny: number | null;
+  costEstimateSource: 'configured_rate' | 'unknown';
+  createdAt: string;
+}
+
+export interface AdminQualityReport {
+  environment: Environment;
+  generatedAt: string;
+  feedbackSummary: {
+    totalFeedback: number;
+    employeeAdoptedCount: number;
+    employeeModifiedCount: number;
+    financeConfirmedCount: number;
+    financeRejectedCount: number;
+    unknownAuditCount: number;
+    /** 员工采纳率（未修改推荐 / 已确认推荐），不等于财务正确率 */
+    adoptionRate: number | null;
+    /** 财务标注正确率（无真实审核标注时明确返回 null 并标记 N/A） */
+    financeAccuracyRate: number | null;
+    financeAccuracyNote: string;
+  };
+  memoryGovernance: {
+    activePolicies: number;
+    approvedDeptCases: number;
+    pendingDeptCases: number;
+    needsReverifyDeptCases: number;
+    activePersonalPreferences: number;
+    candidatePersonalPreferences: number;
+  };
+  modelGovernance: {
+    totalCalls: number;
+    successCalls: number;
+    fallbackCalls: number;
+    budgetExceededCalls: number;
+    errorCalls: number;
+    totalInputTokens: number;
+    totalOutputTokens: number;
+    totalCachedTokens: number;
+    estimatedCostCny: number | null;
+    costNote: string;
+    avgLatencyMs: number;
+  };
 }

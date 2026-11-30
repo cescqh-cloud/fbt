@@ -110,3 +110,13 @@ export const submitAnswersBodySchema = z.object({
     )
     .min(1),
 });
+
+export const confirmMemoryCandidateBodySchema = z.object({
+  action: z.enum(['confirm', 'disable']).default('confirm'),
+});
+
+export const reviewFeedbackBodySchema = z.object({
+  outcomeStatus: z.enum(['FINANCE_CONFIRMED', 'FINANCE_REJECTED']),
+  reasonCode: z.string().trim().max(64).optional(),
+  note: z.string().trim().max(300).optional(),
+});
