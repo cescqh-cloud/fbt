@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { matchVoucherCitations } from '@ai-reimbursement/agent-memory';
 import type { ReimbursementRepository } from '@ai-reimbursement/database';
 import {
@@ -38,6 +38,8 @@ import {
   sumMoney,
   type ActorContext,
   type AiAnalysisReport,
+  type AnalysisRunRecord,
+  type AnalysisSuggestedPatch,
   type ApiCallLogRecord,
   type ClassificationRecommendation,
   type ConfirmationPreview,
@@ -49,8 +51,10 @@ import {
   type InvoiceFileRecord,
   type PolicyCitation,
   type ReimbursementDraft,
+  type ReimbursementEventGroup,
   type ReimbursementTaskRecord,
   type TaskStepRecord,
+  type UnifiedReviewResponse,
   type ValidationIssue,
   type ValidationResult,
 } from '@ai-reimbursement/shared';
@@ -64,6 +68,11 @@ import {
   buildConfirmationSummary,
   generateConfirmationCredentials,
 } from './confirmation.js';
+import {
+  buildEventGroupCandidates,
+  buildUnifiedReview,
+  validateAndNormalizeUserEvents,
+} from './orchestration/index.js';
 
 export interface ReimbursementServiceOptions {
   environment: Environment;
@@ -2551,6 +2560,35 @@ export class ReimbursementService {
       });
     }
 
+    const confirmedSet = new Set<string>(draft.confirmedFields ?? []);
+    if (input.purpose !== undefined && input.purpose.trim() && input.purpose !== draft.purpose) {
+      confirmedSet.add('draft:purpose');
+    }
+    if (input.legalEntityId !== undefined && input.legalEntityId !== draft.actor.legalEntityId) {
+      confirmedSet.add('draft:legalEntityId');
+    }
+    if (input.items) {
+      for (const item of input.items) {
+        const prevItem = draft.items.find((d) => d.id === item.id);
+        if (item.categoryId && item.categoryId !== prevItem?.categoryId) {
+          confirmedSet.add(`item:${item.id}:categoryId`);
+        }
+        if (item.purpose !== undefined && item.purpose.trim() && item.purpose !== prevItem?.purpose) {
+          confirmedSet.add(`item:${item.id}:purpose`);
+        }
+        if (item.amount !== undefined && item.amount !== null && item.amount !== prevItem?.amount) {
+          confirmedSet.add(`item:${item.id}:amount`);
+        }
+        if (item.fields) {
+          for (const [fk, fv] of Object.entries(item.fields)) {
+            if (fv !== undefined && fv !== null && fv !== '' && prevItem?.fields[fk] !== fv) {
+              confirmedSet.add(`item:${item.id}:field:${fk}`);
+            }
+          }
+        }
+      }
+    }
+
     const totalAmount = sumMoney(nextItems.map((i) => i.amount));
     const saved = this.repo.saveDraftWithOptimisticLock(
       {
@@ -2562,6 +2600,7 @@ export class ReimbursementService {
         purpose: input.purpose !== undefined ? input.purpose : draft.purpose,
         items: nextItems,
         totalAmount,
+        confirmedFields: [...confirmedSet],
       },
       input.expectedRevision
     );
@@ -2592,6 +2631,736 @@ export class ReimbursementService {
     const files = this.repo.listInvoiceFilesByTask(taskId);
     const invoices = this.repo.listInvoicesByTask(taskId);
     return this.evaluateValidation(actor, task, draft, files, invoices);
+  }
+
+  /**
+   * M1.5.2：获取统一预审结果（确定性 Issue 契约 + 集中去重追问 + 报销事件建议层 + 派生阶段）。
+   */
+  getUnifiedReview(actor: ActorContext, taskId: string): UnifiedReviewResponse {
+    const detail = this.getTaskDetail(actor, taskId);
+    const categories = this.repo.listCategories(this.options.environment);
+    const formSchemas = this.repo.listFormSchemas(this.options.environment);
+    const events = buildEventGroupCandidates({
+      draft: detail.draft,
+      invoices: detail.invoices,
+      categories,
+    });
+    const latestRun = this.repo.getLatestAnalysisRunByTask(taskId);
+    return buildUnifiedReview({
+      task: detail.task,
+      draft: detail.draft,
+      files: detail.files,
+      invoices: detail.invoices,
+      steps: detail.steps,
+      validation: detail.validation,
+      recommendations: detail.recommendations,
+      formSchemas,
+      categories,
+      events,
+      latestAnalysisRunId: latestRun?.id ?? null,
+    });
+  }
+
+  /**
+   * M1.5.2：员工手动合并、拆分或重命名报销业务事件（强校验每票只出现一次 + 金额守恒 + 乐观锁）。
+   */
+  patchTaskEvents(
+    actor: ActorContext,
+    taskId: string,
+    input: {
+      expectedRevision: number;
+      events: Array<{
+        id?: string;
+        title: string;
+        scenario?: string | null;
+        invoiceIds: string[];
+        travelApplicationId?: string | null;
+      }>;
+    }
+  ): { detail: TaskDetailResponse; review: UnifiedReviewResponse } {
+    const task = this.assertTaskAccess(actor, taskId);
+    this.assertTaskEditable(task);
+    const draft = this.repo.getDraftByTaskId(taskId);
+    if (!draft) {
+      throw new AppError('NOT_FOUND', `任务草稿不存在: ${taskId}`);
+    }
+    if (draft.revision !== input.expectedRevision) {
+      throw new AppError(
+        'CONFLICT_ERROR',
+        `草稿版本冲突：期望 revision=${input.expectedRevision}，当前 revision=${draft.revision}，请刷新后重试`
+      );
+    }
+
+    const invoices = this.repo.listInvoicesByTask(taskId);
+    const normalizedEvents = validateAndNormalizeUserEvents({
+      draft,
+      invoices,
+      requestedEvents: input.events,
+    });
+
+    const confirmedSet = new Set<string>(draft.confirmedFields ?? []);
+    confirmedSet.add('events:manual');
+
+    // 若事件指定了 travelApplicationId，同步到对应明细的字段中（不覆盖已单独确认的字段）
+    const nextItems = draft.items.map((item) => {
+      const matchedEvent = normalizedEvents.find((ev) =>
+        ev.invoiceIds.some((iid) => item.invoiceIds.includes(iid))
+      );
+      if (
+        matchedEvent?.travelApplicationId &&
+        !confirmedSet.has(`item:${item.id}:field:travelApplicationId`)
+      ) {
+        return {
+          ...item,
+          fields: {
+            ...item.fields,
+            travelApplicationId: matchedEvent.travelApplicationId,
+          },
+        };
+      }
+      return item;
+    });
+
+    this.repo.saveDraftWithOptimisticLock(
+      {
+        ...draft,
+        items: nextItems,
+        events: normalizedEvents,
+        confirmedFields: [...confirmedSet],
+      },
+      input.expectedRevision
+    );
+    this.repo.invalidateConfirmationTokensForTask(taskId, new Date().toISOString());
+
+    const detail = this.getTaskDetail(actor, taskId);
+    this.repo.updateTaskStatus(
+      taskId,
+      detail.validation.canConfirm ? 'DRAFT_READY' : 'NEEDS_INPUT'
+    );
+    return {
+      detail: this.getTaskDetail(actor, taskId),
+      review: this.getUnifiedReview(actor, taskId),
+    };
+  }
+
+  /**
+   * M1.5.2：提交集中追问的结构化回答（支持按任务/事件/明细范围一次性应用 + 保护已确认字段 + 失效旧确认令牌）。
+   */
+  submitReviewAnswers(
+    actor: ActorContext,
+    taskId: string,
+    input: {
+      expectedRevision: number;
+      scenario?: string;
+      answers: Array<{
+        field: string;
+        value: string | number | boolean;
+        scope?: 'task' | 'event' | 'item';
+        targetIds?: string[];
+        eventId?: string | null;
+      }>;
+    }
+  ): { detail: TaskDetailResponse; review: UnifiedReviewResponse } {
+    const task = this.assertTaskAccess(actor, taskId);
+    this.assertTaskEditable(task);
+    const draft = this.repo.getDraftByTaskId(taskId);
+    if (!draft) {
+      throw new AppError('NOT_FOUND', `任务草稿不存在: ${taskId}`);
+    }
+    if (draft.revision !== input.expectedRevision) {
+      throw new AppError(
+        'CONFLICT_ERROR',
+        `草稿版本冲突：期望 revision=${input.expectedRevision}，当前 revision=${draft.revision}，请刷新后重试`
+      );
+    }
+
+    const employee = this.resolveEmployeeOrThrow(actor);
+    const categories = this.repo.listCategories(this.options.environment);
+    const allowedCategories = filterAllowedCategories(
+      categories,
+      employee,
+      draft.actor.legalEntityId
+    );
+    const allowedById = new Map(allowedCategories.map((c) => [c.id, c]));
+    const confirmedSet = new Set<string>(draft.confirmedFields ?? []);
+
+    let nextPurpose = draft.purpose;
+    let nextItems = draft.items.map((it) => ({ ...it, fields: { ...it.fields } }));
+    const currentEvents =
+      draft.events && draft.events.length > 0
+        ? draft.events
+        : buildEventGroupCandidates({
+            draft,
+            invoices: this.repo.listInvoicesByTask(taskId),
+            categories,
+          });
+
+    const resolveTargetItemIds = (ans: {
+      scope?: 'task' | 'event' | 'item';
+      targetIds?: string[];
+      eventId?: string | null;
+    }): Set<string> => {
+      if (ans.targetIds && ans.targetIds.length > 0) {
+        const validItemIds = new Set(nextItems.map((it) => it.id));
+        const filtered = ans.targetIds.filter((id) => validItemIds.has(id));
+        if (filtered.length > 0) return new Set(filtered);
+      }
+      if (ans.eventId) {
+        const ev = currentEvents.find((e) => e.id === ans.eventId);
+        if (ev && ev.itemIds.length > 0) return new Set(ev.itemIds);
+      }
+      return new Set(nextItems.map((it) => it.id));
+    };
+
+    const resolveScenarioCategoryId = (scenarioValue: string): string | null => {
+      const patterns: Record<string, RegExp> = {
+        business_travel: /差旅餐|出差补贴|差旅餐饮|餐补/,
+        client_entertainment: /招待|接待/,
+        team_building: /团建|福利/,
+        overtime_meal: /加班|工作餐|误餐/,
+        city_commute: /市内交通|交通费/,
+      };
+      const re = patterns[scenarioValue];
+      if (!re) return null;
+      const found = allowedCategories.find((c) => re.test(`${c.name} ${c.description}`));
+      return found?.id ?? null;
+    };
+
+    const scenarioDefaultPurpose: Record<string, string> = {
+      business_travel: '出差期间公务报销',
+      client_entertainment: '商务接待客户餐饮',
+      team_building: '部门团建活动',
+      overtime_meal: '加班工作餐',
+      city_commute: '市内公务出行交通',
+    };
+
+    for (const ans of input.answers) {
+      const field = ans.field.trim();
+      const rawVal = typeof ans.value === 'string' ? ans.value.trim() : ans.value;
+      if (rawVal === '' || rawVal === null || rawVal === undefined) continue;
+
+      if (field === 'purpose') {
+        nextPurpose = String(rawVal);
+        confirmedSet.add('draft:purpose');
+        continue;
+      }
+
+      if (field === 'businessScenario') {
+        const scenarioKey = String(rawVal);
+        const mappedCatId = resolveScenarioCategoryId(scenarioKey);
+        const targetIds = resolveTargetItemIds(ans);
+        if (!nextPurpose.trim() && scenarioDefaultPurpose[scenarioKey]) {
+          nextPurpose = scenarioDefaultPurpose[scenarioKey]!;
+        }
+        nextItems = nextItems.map((it) => {
+          if (!targetIds.has(it.id)) return it;
+          const nextCat = mappedCatId ?? it.categoryId;
+          if (mappedCatId) confirmedSet.add(`item:${it.id}:categoryId`);
+          return {
+            ...it,
+            categoryId: nextCat,
+            fields: {
+              ...it.fields,
+              businessScenario: scenarioKey,
+            },
+          };
+        });
+        continue;
+      }
+
+      if (field === 'categoryId') {
+        const catId = String(rawVal);
+        if (!allowedById.has(catId)) {
+          throw new AppError(
+            'FORBIDDEN_ERROR',
+            `所选费用类别 ${catId} 不在当前员工或法人授权范围内`
+          );
+        }
+        const targetIds = resolveTargetItemIds(ans);
+        nextItems = nextItems.map((it) => {
+          if (!targetIds.has(it.id)) return it;
+          confirmedSet.add(`item:${it.id}:categoryId`);
+          return { ...it, categoryId: catId };
+        });
+        continue;
+      }
+
+      // 动态必填字段（例如 travelApplicationId、city、route、nights、guestCompany、guestCount）
+      const targetIds = resolveTargetItemIds(ans);
+      const coerced =
+        (field === 'nights' || field === 'guestCount') && typeof rawVal === 'string'
+          ? Number(rawVal)
+          : rawVal;
+      nextItems = nextItems.map((it) => {
+        if (!targetIds.has(it.id)) return it;
+        confirmedSet.add(`item:${it.id}:field:${field}`);
+        return {
+          ...it,
+          fields: {
+            ...it.fields,
+            [field]: Number.isNaN(coerced as number) ? rawVal : coerced,
+          },
+        };
+      });
+    }
+
+    const updatedEvents = currentEvents.map((ev) => {
+      const travelAns = input.answers.find((a) => a.field === 'travelApplicationId');
+      if (travelAns && (!travelAns.eventId || travelAns.eventId === ev.id)) {
+        return { ...ev, travelApplicationId: String(travelAns.value).trim() || ev.travelApplicationId };
+      }
+      return ev;
+    });
+
+    this.repo.saveDraftWithOptimisticLock(
+      {
+        ...draft,
+        purpose: nextPurpose,
+        items: nextItems,
+        totalAmount: sumMoney(nextItems.map((i) => i.amount)),
+        events: updatedEvents,
+        confirmedFields: [...confirmedSet],
+      },
+      input.expectedRevision
+    );
+    this.repo.invalidateConfirmationTokensForTask(taskId, new Date().toISOString());
+
+    const refreshed = this.getTaskDetail(actor, taskId);
+    this.repo.updateTaskStatus(
+      taskId,
+      refreshed.validation.canConfirm ? 'DRAFT_READY' : 'NEEDS_INPUT'
+    );
+    return {
+      detail: this.getTaskDetail(actor, taskId),
+      review: this.getUnifiedReview(actor, taskId),
+    };
+  }
+
+  /**
+   * M1.5.2：统一确定性报销分析编排入口（INGEST → RECOGNIZE → NORMALIZE → GROUP_CANDIDATES → CLASSIFY → VALIDATE → READY/NEEDS_INPUT）。
+   * - 按 inputHash 去重，避免前端或重复点击重复触发多套识别/LLM 链路；
+   * - 严守员工已确认字段保护，不得因重新分析静默覆盖人工确认内容；
+   * - 采用乐观锁防并发过期写：分析期间若草稿 revision 已递增，自动丢弃过期结果并标为 STALE_DISCARDED；
+   * - 绝不暴露或执行外部财务写入。
+   */
+  async analyzeTask(
+    actor: ActorContext,
+    taskId: string,
+    options?: {
+      userNote?: string;
+      scenario?: string;
+      forceRecompute?: boolean;
+      beforeApplyHook?: () => Promise<void>;
+    }
+  ): Promise<{
+    run: AnalysisRunRecord;
+    detail: TaskDetailResponse;
+    review: UnifiedReviewResponse;
+  }> {
+    const task = this.assertTaskAccess(actor, taskId);
+    this.assertTaskEditable(task);
+
+    // 1. 增量识别：仅当存在尚未识别的 STORED 文件时触发识别，避免重复 OCR
+    const filesBefore = this.repo.listInvoiceFilesByTask(taskId);
+    const hasPendingFiles = filesBefore.some((f) => f.status === 'STORED');
+    if (hasPendingFiles) {
+      await this.recognizeTask(actor, taskId);
+    }
+
+    const baseDraft = this.repo.getDraftByTaskId(taskId);
+    if (!baseDraft) {
+      throw new AppError('NOT_FOUND', `任务草稿不存在: ${taskId}`);
+    }
+    const files = this.repo.listInvoiceFilesByTask(taskId);
+    const invoices = this.repo.listInvoicesByTask(taskId);
+    const startRevision = baseDraft.revision;
+    const confirmedSet = new Set<string>(baseDraft.confirmedFields ?? []);
+    const userNote = options?.userNote?.trim() ?? '';
+    const scenario = options?.scenario?.trim() ?? '';
+
+    // 2. 计算只读 inputHash 用于分析去重（基于文件、发票、员工已确认字段、业务说明与场景，避免相同输入重复调 LLM）
+    const computeInputHash = (d: ReimbursementDraft) =>
+      createHash('sha256')
+        .update(
+          JSON.stringify({
+            legalEntityId: d.actor.legalEntityId,
+            confirmedFields: [...(d.confirmedFields ?? [])].sort(),
+            confirmedSnapshot: (d.confirmedFields ?? []).sort().map((k) => {
+              if (k === 'draft:purpose') return `${k}=${d.purpose}`;
+              if (k === 'draft:legalEntityId') return `${k}=${d.actor.legalEntityId}`;
+              return k;
+            }),
+            fileDigests: files.map((f) => `${f.id}:${f.sha256}:${f.status}`).sort(),
+            invoiceDigests: invoices
+              .map(
+                (i) =>
+                  `${i.id}:${i.status}:${i.invoiceNumber ?? ''}:${i.totalAmount ?? ''}:${i.goodsName ?? ''}:${i.buyerTaxNumber ?? ''}`
+              )
+              .sort(),
+            userNote,
+            scenario,
+          })
+        )
+        .digest('hex');
+    const inputHash = computeInputHash(baseDraft);
+
+    if (!options?.forceRecompute) {
+      const cached = this.repo.findCompletedAnalysisRunByHash(taskId, inputHash);
+      if (cached) {
+        const dedupedRun: AnalysisRunRecord = { ...cached, deduplicated: true };
+        return {
+          run: dedupedRun,
+          detail: this.getTaskDetail(actor, taskId),
+          review: this.getUnifiedReview(actor, taskId),
+        };
+      }
+    }
+
+    const now = new Date().toISOString();
+    const runId = `RUN-${randomUUID().slice(0, 12).toUpperCase()}`;
+    const initialRun: AnalysisRunRecord = {
+      id: runId,
+      taskId,
+      tenantId: actor.tenantId,
+      environment: this.options.environment,
+      employeeId: actor.employeeId,
+      revision: startRevision,
+      appliedRevision: null,
+      inputHash,
+      stage: 'CLASSIFY',
+      status: 'RUNNING',
+      deduplicated: false,
+      invoiceIds: invoices.map((i) => i.id),
+      events: [],
+      suggestedPatches: [],
+      issues: [],
+      questions: [],
+      summary: '正在整理票据并执行确定性规则预审…',
+      sources: [],
+      policyVersion: baseDraft.policyVersion || DEFAULT_POLICY_VERSION,
+      modelTraceId: null,
+      errorCode: null,
+      errorMessage: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.repo.createAnalysisRun(initialRun);
+
+    try {
+      const employee = this.resolveEmployeeOrThrow(actor);
+      const orgs = this.repo.listOrganizations(this.options.environment, actor.tenantId);
+      const selectedOrg = orgs.find(
+        (o) => o.legalEntityId === baseDraft.actor.legalEntityId
+      );
+      const categories = this.repo.listCategories(this.options.environment);
+      const allowedCategories = filterAllowedCategories(
+        categories,
+        employee,
+        baseDraft.actor.legalEntityId
+      );
+      const allowedCategoryIds = new Set(allowedCategories.map((c) => c.id));
+      const formSchemas = this.repo.listFormSchemas(this.options.environment);
+      const rules = this.repo.listClassificationRules(this.options.environment);
+      const preValidation = this.evaluateValidation(
+        actor,
+        this.repo.getTask(taskId)!,
+        baseDraft,
+        files,
+        invoices
+      );
+
+      const history = [...(this.dialogueCache.get(taskId) ?? [])];
+      const effectiveNote =
+        userNote ||
+        (scenario === 'business_travel'
+          ? '因公出差报销'
+          : scenario === 'client_entertainment'
+            ? '商务招待客户'
+            : scenario === 'city_commute'
+              ? '市内公务打车'
+              : '');
+
+      let modelTraceId: string | null = null;
+      const sources = new Set<string>(['rule_engine', 'voucher_policy']);
+      let analysisResult: Awaited<ReturnType<AiReimbursementAnalyzer['analyze']>> | null =
+        null;
+
+      if (baseDraft.items.length > 0 && invoices.length > 0) {
+        modelTraceId = `ANA-${randomUUID().slice(0, 10)}`;
+        analysisResult = await this.aiAnalyzer.analyze({
+          taskPurpose: baseDraft.purpose,
+          items: baseDraft.items,
+          invoices,
+          dialogueHistory: history.map((m) => ({ role: m.role, content: m.content })),
+          latestUserMessage: effectiveNote || undefined,
+          employee,
+          legalEntityId: baseDraft.actor.legalEntityId,
+          legalEntityName: selectedOrg?.legalEntityName ?? employee.legalEntityName,
+          legalEntityTaxNumber: selectedOrg?.taxNumber ?? null,
+          categories,
+          formSchemas,
+          rules,
+          applicablePolicies: preValidation.policyCitations ?? [],
+        });
+        sources.add(
+          analysisResult.report.engine === 'llm' ? 'llm_assistant' : 'rule_fallback'
+        );
+      }
+
+      // 测试钩子：允许验证分析执行期间用户并发编辑草稿时，过期结果必须被丢弃
+      if (options?.beforeApplyHook) {
+        await options.beforeApplyHook();
+      }
+
+      // 3. 乐观锁检查：如果分析期间草稿已经被员工修改，立即丢弃过期结果，绝不覆盖新版本！
+      const latestDraft = this.repo.getDraftByTaskId(taskId)!;
+      if (latestDraft.revision !== startRevision) {
+        const discarded: AnalysisRunRecord = {
+          ...initialRun,
+          stage: 'VALIDATE',
+          status: 'STALE_DISCARDED',
+          summary: `分析期间草稿已更新至 revision=${latestDraft.revision}（分析起点 revision=${startRevision}），已安全丢弃过期分析结果以保护您的最新修改`,
+          sources: [...sources],
+          modelTraceId,
+          updatedAt: new Date().toISOString(),
+        };
+        this.repo.updateAnalysisRun(discarded);
+        return {
+          run: discarded,
+          detail: this.getTaskDetail(actor, taskId),
+          review: this.getUnifiedReview(actor, taskId),
+        };
+      }
+
+      // 4. 在保护员工已确认字段的前提下计算可应用补丁
+      const suggestedPatches: AnalysisSuggestedPatch[] = [];
+      let nextPurpose = baseDraft.purpose;
+      let draftChanged = false;
+
+      if (analysisResult?.draftPurpose?.trim()) {
+        const suggestedPurpose = analysisResult.draftPurpose.trim();
+        if (confirmedSet.has('draft:purpose')) {
+          if (suggestedPurpose !== baseDraft.purpose) {
+            suggestedPatches.push({
+              targetType: 'draft',
+              targetId: baseDraft.id,
+              field: 'purpose',
+              suggestedValue: suggestedPurpose,
+              reason: '分析建议更新报销事由',
+              applied: false,
+              skippedReason: '员工已手动确认报销事由，禁止自动覆盖',
+            });
+          }
+        } else if (suggestedPurpose !== baseDraft.purpose) {
+          nextPurpose = suggestedPurpose;
+          draftChanged = true;
+          suggestedPatches.push({
+            targetType: 'draft',
+            targetId: baseDraft.id,
+            field: 'purpose',
+            suggestedValue: suggestedPurpose,
+            reason: '依据发票与业务说明生成报销事由',
+            applied: true,
+          });
+        }
+      } else if (effectiveNote && !baseDraft.purpose.trim() && !confirmedSet.has('draft:purpose')) {
+        nextPurpose = effectiveNote;
+        draftChanged = true;
+      }
+
+      const patchByItemId = new Map(
+        (analysisResult?.itemPatches ?? []).map((p) => [p.itemId, p])
+      );
+      const validItemIds = new Set(baseDraft.items.map((it) => it.id));
+
+      const nextItems = baseDraft.items.map((item) => {
+        if (!validItemIds.has(item.id)) return item;
+        const patch = patchByItemId.get(item.id);
+        if (!patch) return item;
+
+        let nextCat = item.categoryId;
+        if (patch.recommendedCategoryId && allowedCategoryIds.has(patch.recommendedCategoryId)) {
+          if (confirmedSet.has(`item:${item.id}:categoryId`)) {
+            if (patch.recommendedCategoryId !== item.categoryId) {
+              suggestedPatches.push({
+                targetType: 'item',
+                targetId: item.id,
+                field: 'categoryId',
+                suggestedValue: patch.recommendedCategoryId,
+                reason: patch.reason,
+                applied: false,
+                skippedReason: '员工已手动确认该明细费用类别，保留人工选择',
+              });
+            }
+          } else if (
+            patch.recommendedCategoryId !== item.categoryId &&
+            (analysisResult?.report.engine === 'llm' || !item.categoryId)
+          ) {
+            nextCat = patch.recommendedCategoryId;
+            draftChanged = true;
+            suggestedPatches.push({
+              targetType: 'item',
+              targetId: item.id,
+              field: 'categoryId',
+              suggestedValue: patch.recommendedCategoryId,
+              reason: patch.reason,
+              applied: true,
+            });
+          }
+        }
+
+        let nextItemPurpose = item.purpose;
+        if (patch.purpose?.trim()) {
+          if (confirmedSet.has(`item:${item.id}:purpose`)) {
+            if (patch.purpose.trim() !== item.purpose) {
+              suggestedPatches.push({
+                targetType: 'item',
+                targetId: item.id,
+                field: 'purpose',
+                suggestedValue: patch.purpose.trim(),
+                reason: '分析建议明细用途',
+                applied: false,
+                skippedReason: '员工已手动确认该明细用途，保留人工选择',
+              });
+            }
+          } else if (!item.purpose.trim() || analysisResult?.report.engine === 'llm') {
+            if (patch.purpose.trim() !== item.purpose) {
+              nextItemPurpose = patch.purpose.trim();
+              draftChanged = true;
+            }
+          }
+        }
+
+        const nextFields: Record<string, unknown> = { ...item.fields };
+        for (const [fk, fv] of Object.entries(patch.extractedFields ?? {})) {
+          if (fv === undefined || fv === null || fv === '') continue;
+          if (confirmedSet.has(`item:${item.id}:field:${fk}`)) {
+            if (item.fields[fk] !== fv) {
+              suggestedPatches.push({
+                targetType: 'item',
+                targetId: item.id,
+                field: fk,
+                suggestedValue: fv,
+                reason: '分析提取动态字段',
+                applied: false,
+                skippedReason: '员工已手动确认该字段，保留人工选择',
+              });
+            }
+            continue;
+          }
+          if (nextFields[fk] !== fv) {
+            nextFields[fk] = fv;
+            draftChanged = true;
+            suggestedPatches.push({
+              targetType: 'item',
+              targetId: item.id,
+              field: fk,
+              suggestedValue: fv,
+              reason: '从说明中提取必填字段',
+              applied: true,
+            });
+          }
+        }
+
+        return {
+          ...item,
+          categoryId: nextCat,
+          purpose: nextItemPurpose,
+          fields: nextFields,
+        };
+      });
+
+      const candidateDraft: ReimbursementDraft = {
+        ...baseDraft,
+        purpose: nextPurpose,
+        items: nextItems,
+        totalAmount: sumMoney(nextItems.map((i) => i.amount)),
+      };
+
+      // 5. 生成/保留报销业务事件归组
+      const events = buildEventGroupCandidates({
+        draft: candidateDraft,
+        invoices,
+        categories,
+        userNote: effectiveNote,
+        scenario: scenario || null,
+      });
+
+      const eventsChanged =
+        JSON.stringify(baseDraft.events ?? []) !== JSON.stringify(events);
+      let appliedRevision = startRevision;
+
+      if (draftChanged || eventsChanged) {
+        const savedDraft = this.repo.saveDraftWithOptimisticLock(
+          {
+            ...candidateDraft,
+            events,
+            confirmedFields: [...confirmedSet],
+          },
+          startRevision
+        );
+        appliedRevision = savedDraft.revision;
+        this.repo.invalidateConfirmationTokensForTask(taskId, new Date().toISOString());
+      }
+
+      if (analysisResult) {
+        this.recommendationsCache.set(taskId, analysisResult.recommendations);
+        this.aiAnalysisCache.set(taskId, analysisResult.report);
+      }
+
+      const finalDetail = this.getTaskDetail(actor, taskId);
+      const hasUnclassified = finalDetail.draft.items.some((it) => !it.categoryId);
+      this.repo.updateTaskStatus(
+        taskId,
+        finalDetail.validation.canConfirm && !hasUnclassified ? 'DRAFT_READY' : 'NEEDS_INPUT'
+      );
+
+      const finalReview = this.getUnifiedReview(actor, taskId);
+      const completedRun: AnalysisRunRecord = {
+        ...initialRun,
+        appliedRevision,
+        stage: finalReview.stage,
+        status: 'COMPLETED',
+        events: finalReview.events,
+        suggestedPatches,
+        issues: finalReview.issues,
+        questions: finalReview.questions,
+        summary: finalReview.summary,
+        sources: [...sources],
+        modelTraceId,
+        updatedAt: new Date().toISOString(),
+      };
+      this.repo.updateAnalysisRun(completedRun);
+
+      return {
+        run: completedRun,
+        detail: this.getTaskDetail(actor, taskId),
+        review: finalReview,
+      };
+    } catch (err) {
+      const appErr = isAppError(err)
+        ? err
+        : new AppError('INTERNAL_ERROR', err instanceof Error ? err.message : '分析失败');
+      this.repo.updateAnalysisRun({
+        ...initialRun,
+        stage: 'VALIDATE',
+        status: 'FAILED',
+        summary: `分析执行异常：${appErr.message}`,
+        errorCode: appErr.code,
+        errorMessage: appErr.message,
+        updatedAt: new Date().toISOString(),
+      });
+      throw err;
+    }
+  }
+
+  getAnalysisRun(actor: ActorContext, taskId: string, runId: string): AnalysisRunRecord {
+    this.assertTaskAccess(actor, taskId);
+    const run = this.repo.getAnalysisRun(runId);
+    if (!run || run.taskId !== taskId) {
+      throw new AppError('NOT_FOUND', `分析记录不存在: ${runId}`);
+    }
+    return run;
   }
 
   createConfirmationPreview(actor: ActorContext, taskId: string): ConfirmationPreview {

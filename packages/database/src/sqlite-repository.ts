@@ -9,6 +9,9 @@ import {
   type AgentMemoryRecord,
   type AgentSessionMessage,
   type AgentSessionRecord,
+  type AnalysisRunRecord,
+  type AnalysisRunStatus,
+  type AnalysisSuggestedPatch,
   type ApiCallLogRecord,
   type ApprovalStatus,
   type AuditEventRecord,
@@ -23,9 +26,13 @@ import {
   type Invoice,
   type InvoiceFileRecord,
   type MemoryLayer,
+  type OrchestrationStage,
   type PrincipalScope,
   type ReimbursementDraft,
+  type ReimbursementEventGroup,
   type ReimbursementTaskRecord,
+  type ReviewIssue,
+  type ReviewQuestion,
   type Role,
   type RoleGrantRecord,
   type RoleGrantSubjectType,
@@ -36,6 +43,8 @@ import {
 import {
   INITIAL_SQLITE_MIGRATION_ID,
   INITIAL_SQLITE_SQL,
+  ORCHESTRATION_RUNS_MIGRATION_ID,
+  ORCHESTRATION_RUNS_SQL,
   SECURITY_RBAC_AUDIT_MIGRATION_ID,
   SECURITY_RBAC_AUDIT_SQL,
 } from './migrations.js';
@@ -90,6 +99,7 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
     this.db.exec(INITIAL_SQLITE_SQL);
     this.db.exec(INVOICE_POOL_SQL);
     this.db.exec(SECURITY_RBAC_AUDIT_SQL);
+    this.db.exec(ORCHESTRATION_RUNS_SQL);
 
     // 幂等增量添加 archived_at 列（兼容已有生产 SQLite 数据，绝不重建表）
     const taskCols = this.db
@@ -99,6 +109,17 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
       this.db.exec('ALTER TABLE reimbursement_task ADD COLUMN archived_at TEXT;');
     }
 
+    // 幂等增量添加 M1.5.2 草稿附属事件归组与员工已确认字段保护列
+    const draftCols = this.db
+      .prepare('PRAGMA table_info(reimbursement_draft)')
+      .all() as Array<{ name?: string }>;
+    if (!draftCols.some((c) => c.name === 'events_json')) {
+      this.db.exec('ALTER TABLE reimbursement_draft ADD COLUMN events_json TEXT;');
+    }
+    if (!draftCols.some((c) => c.name === 'confirmed_fields_json')) {
+      this.db.exec('ALTER TABLE reimbursement_draft ADD COLUMN confirmed_fields_json TEXT;');
+    }
+
     const appliedAt = nowIso();
     const recordMigration = this.db.prepare(
       'INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES (?, ?)'
@@ -106,6 +127,7 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
     recordMigration.run(INITIAL_SQLITE_MIGRATION_ID, appliedAt);
     recordMigration.run('002_personal_invoice_pool', appliedAt);
     recordMigration.run(SECURITY_RBAC_AUDIT_MIGRATION_ID, appliedAt);
+    recordMigration.run(ORCHESTRATION_RUNS_MIGRATION_ID, appliedAt);
   }
 
   seedMockDefaults(): void {
@@ -785,6 +807,12 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
       schemaVersion: String(row.schema_version),
       policyVersion: String(row.policy_version),
       updatedAt: String(row.updated_at),
+      events: row.events_json
+        ? (JSON.parse(String(row.events_json)) as ReimbursementEventGroup[])
+        : undefined,
+      confirmedFields: row.confirmed_fields_json
+        ? (JSON.parse(String(row.confirmed_fields_json)) as string[])
+        : undefined,
     };
   }
 
@@ -795,6 +823,12 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
     return this.withTransaction(() => {
       const nextRevision = expectedRevision + 1;
       const now = nowIso();
+      const eventsJson =
+        draft.events !== undefined ? JSON.stringify(draft.events) : null;
+      const confirmedFieldsJson =
+        draft.confirmedFields !== undefined
+          ? JSON.stringify([...new Set(draft.confirmedFields)])
+          : null;
 
       const resDraft = this.db
         .prepare(
@@ -806,6 +840,8 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
                currency = ?,
                schema_version = ?,
                policy_version = ?,
+               events_json = COALESCE(?, events_json),
+               confirmed_fields_json = COALESCE(?, confirmed_fields_json),
                updated_at = ?
            WHERE id = ? AND task_id = ? AND revision = ?`
         )
@@ -817,6 +853,8 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
           draft.currency,
           draft.schemaVersion,
           draft.policyVersion,
+          eventsJson,
+          confirmedFieldsJson,
           now,
           draft.id,
           draft.taskId,
@@ -1695,6 +1733,166 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
       .prepare('DELETE FROM revoked_sessions WHERE expires_at < ?')
       .run(nowIso());
     return Number(res.changes);
+  }
+
+  // M1.5.2：统一确定性分析运行记录持久化
+  createAnalysisRun(run: AnalysisRunRecord): AnalysisRunRecord {
+    const resultPayload = {
+      invoiceIds: run.invoiceIds,
+      events: run.events,
+      suggestedPatches: run.suggestedPatches,
+      issues: run.issues,
+      questions: run.questions,
+      sources: run.sources,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO analysis_runs (
+          id, task_id, tenant_id, environment, employee_id, revision, applied_revision,
+          input_hash, stage, status, deduplicated, summary, result_json,
+          policy_version, model_trace_id, error_code, error_message, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        run.id,
+        run.taskId,
+        run.tenantId,
+        run.environment,
+        run.employeeId,
+        run.revision,
+        run.appliedRevision,
+        run.inputHash,
+        run.stage,
+        run.status,
+        run.deduplicated ? 1 : 0,
+        run.summary,
+        JSON.stringify(resultPayload),
+        run.policyVersion,
+        run.modelTraceId,
+        run.errorCode,
+        run.errorMessage,
+        run.createdAt,
+        run.updatedAt
+      );
+    return this.getAnalysisRun(run.id)!;
+  }
+
+  updateAnalysisRun(run: AnalysisRunRecord): AnalysisRunRecord {
+    const resultPayload = {
+      invoiceIds: run.invoiceIds,
+      events: run.events,
+      suggestedPatches: run.suggestedPatches,
+      issues: run.issues,
+      questions: run.questions,
+      sources: run.sources,
+    };
+    this.db
+      .prepare(
+        `UPDATE analysis_runs
+         SET applied_revision = ?,
+             stage = ?,
+             status = ?,
+             deduplicated = ?,
+             summary = ?,
+             result_json = ?,
+             policy_version = ?,
+             model_trace_id = ?,
+             error_code = ?,
+             error_message = ?,
+             updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        run.appliedRevision,
+        run.stage,
+        run.status,
+        run.deduplicated ? 1 : 0,
+        run.summary,
+        JSON.stringify(resultPayload),
+        run.policyVersion,
+        run.modelTraceId,
+        run.errorCode,
+        run.errorMessage,
+        run.updatedAt,
+        run.id
+      );
+    return this.getAnalysisRun(run.id)!;
+  }
+
+  getAnalysisRun(id: string): AnalysisRunRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM analysis_runs WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapAnalysisRun(row) : null;
+  }
+
+  getLatestAnalysisRunByTask(taskId: string): AnalysisRunRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM analysis_runs
+         WHERE task_id = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`
+      )
+      .get(taskId) as Record<string, unknown> | undefined;
+    return row ? this.mapAnalysisRun(row) : null;
+  }
+
+  findCompletedAnalysisRunByHash(
+    taskId: string,
+    inputHash: string
+  ): AnalysisRunRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM analysis_runs
+         WHERE task_id = ? AND input_hash = ? AND status = 'COMPLETED'
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`
+      )
+      .get(taskId, inputHash) as Record<string, unknown> | undefined;
+    return row ? this.mapAnalysisRun(row) : null;
+  }
+
+  private mapAnalysisRun(r: Record<string, unknown>): AnalysisRunRecord {
+    const parsed = JSON.parse(String(r.result_json || '{}')) as {
+      invoiceIds?: string[];
+      events?: ReimbursementEventGroup[];
+      suggestedPatches?: AnalysisSuggestedPatch[];
+      issues?: ReviewIssue[];
+      questions?: ReviewQuestion[];
+      sources?: string[];
+    };
+    return {
+      id: String(r.id),
+      taskId: String(r.task_id),
+      tenantId: String(r.tenant_id),
+      environment: r.environment as Environment,
+      employeeId: String(r.employee_id),
+      revision: Number(r.revision),
+      appliedRevision:
+        r.applied_revision !== null && r.applied_revision !== undefined
+          ? Number(r.applied_revision)
+          : null,
+      inputHash: String(r.input_hash),
+      stage: r.stage as OrchestrationStage,
+      status: r.status as AnalysisRunStatus,
+      deduplicated: Number(r.deduplicated) === 1,
+      invoiceIds: Array.isArray(parsed.invoiceIds) ? parsed.invoiceIds : [],
+      events: Array.isArray(parsed.events) ? parsed.events : [],
+      suggestedPatches: Array.isArray(parsed.suggestedPatches)
+        ? parsed.suggestedPatches
+        : [],
+      issues: Array.isArray(parsed.issues) ? parsed.issues : [],
+      questions: Array.isArray(parsed.questions) ? parsed.questions : [],
+      summary: String(r.summary ?? ''),
+      sources: Array.isArray(parsed.sources) ? parsed.sources : [],
+      policyVersion: String(r.policy_version),
+      modelTraceId: r.model_trace_id ? String(r.model_trace_id) : null,
+      errorCode: r.error_code ? String(r.error_code) : null,
+      errorMessage: r.error_message ? String(r.error_message) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
   }
 
   private mapRoleGrant(r: Record<string, unknown>): RoleGrantRecord {

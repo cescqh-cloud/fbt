@@ -51,6 +51,10 @@ export interface ServerConfig {
   loginRateLimitWindowMs?: number;
   /** 写接口每分钟请求限流上限 */
   writeRateLimitMaxPerMinute?: number;
+  /** M1.5.2 功能开关：默认启用简洁工作台（关闭时回退旧专业模式，不影响 M1.5.1 安全保护） */
+  simpleWorkbench?: boolean;
+  /** M1.5.2 功能开关：默认启用统一确定性分析编排入口 */
+  unifiedAnalysis?: boolean;
   modelSettingsAdminRequired: boolean;
   maxFileMb: number;
   maxFilesPerTask: number;
@@ -185,6 +189,10 @@ export function loadConfigFromEnv(
     writeRateLimitMaxPerMinute:
       overrides?.writeRateLimitMaxPerMinute ??
       Number(process.env.WRITE_RATE_LIMIT_MAX_PER_MINUTE ?? 120),
+    simpleWorkbench:
+      overrides?.simpleWorkbench ?? process.env.SIMPLE_WORKBENCH !== 'false',
+    unifiedAnalysis:
+      overrides?.unifiedAnalysis ?? process.env.UNIFIED_ANALYSIS !== 'false',
     modelSettingsAdminRequired: overrides?.modelSettingsAdminRequired ??
       (process.env.MODEL_SETTINGS_ADMIN_REQUIRED ? process.env.MODEL_SETTINGS_ADMIN_REQUIRED === 'true' : appEnv !== 'mock'),
     maxFileMb: overrides?.maxFileMb ?? Number(process.env.MAX_FILE_MB ?? 20),

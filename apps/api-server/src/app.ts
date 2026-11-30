@@ -30,6 +30,7 @@ import {
   ALL_ROLES,
   AppError,
   confirmTaskBodySchema,
+  createAnalysisRunBodySchema,
   createRuleBodySchema,
   createTaskBodySchema,
   DEFAULT_POLICY_VERSION,
@@ -39,7 +40,9 @@ import {
   labOperationBodySchema,
   parseCompanySectorCsv,
   patchDraftBodySchema,
+  patchEventsBodySchema,
   registerLegalEntitySectorEntries,
+  submitAnswersBodySchema,
   type ActorContext,
   type AuthPrincipal,
   type PrincipalScope,
@@ -1191,6 +1194,10 @@ export async function createApp(
       agentRuntime: agentRuntime.getRuntimeInfo(),
       modelSettings: modelSettings.summary(),
       securityChecks: startupSecurity,
+      featureFlags: {
+        simpleWorkbench: config.simpleWorkbench !== false,
+        unifiedAnalysis: config.unifiedAnalysis !== false,
+      },
       capabilities,
     };
   });
@@ -1708,6 +1715,69 @@ export async function createApp(
     const actor = resolveActor(req);
     const { id } = req.params as { id: string };
     return service.runAiAnalysis(actor, id);
+  });
+
+  // M1.5.2：统一确定性分析编排、报销事件归组、统一预审与集中追问回答
+  app.post('/api/tasks/:id/analysis-runs', async (req, reply) => {
+    if (config.unifiedAnalysis === false) {
+      throw new AppError('CONFLICT_ERROR', '当前环境已通过 UNIFIED_ANALYSIS=false 关闭统一分析入口');
+    }
+    const actor = resolveActor(req);
+    const { id } = req.params as { id: string };
+    const body = createAnalysisRunBodySchema.parse(req.body ?? {});
+    const result = await service.analyzeTask(actor, id, body);
+    return reply.status(202).send({
+      runId: result.run.id,
+      ...result,
+    });
+  });
+
+  app.get('/api/tasks/:id/analysis-runs/:runId', async (req) => {
+    const actor = resolveActor(req);
+    const { id, runId } = req.params as { id: string; runId: string };
+    return {
+      run: service.getAnalysisRun(actor, id, runId),
+    };
+  });
+
+  app.get('/api/tasks/:id/review', async (req) => {
+    const actor = resolveActor(req);
+    const { id } = req.params as { id: string };
+    return service.getUnifiedReview(actor, id);
+  });
+
+  app.patch('/api/tasks/:id/events', async (req) => {
+    const principal = resolvePrincipal(req);
+    const actor = resolveActor(req);
+    const { id } = req.params as { id: string };
+    const body = patchEventsBodySchema.parse(req.body ?? {});
+    const result = service.patchTaskEvents(actor, id, body);
+    auditAction(req, principal, {
+      action: 'task:patch_events',
+      objectType: 'reimbursement_task',
+      objectId: id,
+      objectVersion: String(result.detail.draft.revision),
+      result: 'ALLOWED',
+      metadata: { eventCount: result.review.events.length },
+    });
+    return result;
+  });
+
+  app.post('/api/tasks/:id/answers', async (req) => {
+    const principal = resolvePrincipal(req);
+    const actor = resolveActor(req);
+    const { id } = req.params as { id: string };
+    const body = submitAnswersBodySchema.parse(req.body ?? {});
+    const result = service.submitReviewAnswers(actor, id, body);
+    auditAction(req, principal, {
+      action: 'task:submit_answers',
+      objectType: 'reimbursement_task',
+      objectId: id,
+      objectVersion: String(result.detail.draft.revision),
+      result: 'ALLOWED',
+      metadata: { fields: body.answers.map((a) => a.field) },
+    });
+    return result;
   });
 
   app.post('/api/tasks/:id/chat', async (req) => {
