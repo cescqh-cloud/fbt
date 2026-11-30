@@ -27,6 +27,7 @@ import {
   ReimbursementService,
 } from '@ai-reimbursement/reimbursement-core';
 import {
+  ALL_ROLES,
   AppError,
   confirmTaskBodySchema,
   createRuleBodySchema,
@@ -40,6 +41,10 @@ import {
   patchDraftBodySchema,
   registerLegalEntitySectorEntries,
   type ActorContext,
+  type AuthPrincipal,
+  type PrincipalScope,
+  type Role,
+  type RoleGrantSubjectType,
 } from '@ai-reimbursement/shared';
 import { LocalFileStorage } from '@ai-reimbursement/storage';
 import { LocalTaskQueue } from '@ai-reimbursement/task-queue';
@@ -48,6 +53,7 @@ import {
   buildClearSessionCookieHeader,
   buildSetSessionCookieHeader,
   deriveSessionSecret,
+  generateSessionId,
   parseBasicAuthHeader,
   parseCookieHeader,
   SESSION_COOKIE_NAME,
@@ -57,6 +63,20 @@ import {
   verifySessionToken,
   type AuthSession,
 } from './auth.js';
+import {
+  assertSameOriginCsrf,
+  canPerformAction,
+  evaluateStartupSecurityChecks,
+  isAuthExemptApiPath,
+  isHttpsRequest,
+  isRegisteredApiRoute,
+  listAllowedActionsForPrincipal,
+  mergeScopes,
+  normalizeRoles,
+  recordAuditEvent,
+  SlidingWindowRateLimiter,
+  type SecurityAction,
+} from './auth/index.js';
 import {
   DingTalkClient,
   DingTalkStreamBot,
@@ -190,12 +210,16 @@ export async function createApp(
       }
     }
   }
-  const modelSettings = new ModelSettingsStore({
-    enabled: config.llmProvider === 'openai_compatible',
-    baseUrl: config.llmBaseUrl,
-    apiKey: config.llmApiKey,
-    model: config.llmModel,
-  }, config.modelSettingsPath);
+  const modelSettings = new ModelSettingsStore(
+    {
+      enabled: config.llmProvider === 'openai_compatible',
+      baseUrl: config.llmBaseUrl,
+      apiKey: config.llmApiKey,
+      model: config.llmModel,
+    },
+    config.modelSettingsPath,
+    config.llmAllowedIntranetHosts ?? []
+  );
   const initialModel = modelSettings.current();
   Object.assign(config, {
     llmProvider: initialModel.enabled ? 'openai_compatible' : 'disabled',
@@ -362,30 +386,45 @@ export async function createApp(
     }
   );
 
-  const authGateEnabled = Boolean(config.authHtpasswdFile);
-  const sessionSecret = deriveSessionSecret([
-    config.sessionSecret,
-    config.dingtalkClientSecret,
-    config.fenbeitongAppKey,
-    config.authHtpasswdFile,
-  ]);
+  const startupSecurity = evaluateStartupSecurityChecks(config);
+  const authGateEnabled = startupSecurity.enforcedAuthGate;
+  const sessionSecret = config.sessionSecret.trim()
+    ? deriveSessionSecret([config.sessionSecret.trim()])
+    : deriveSessionSecret([
+        config.dingtalkClientSecret,
+        config.fenbeitongAppKey,
+        config.authHtpasswdFile,
+      ]);
+
+  const loginRateLimiter = new SlidingWindowRateLimiter(
+    Math.max(1, config.loginRateLimitMaxAttempts ?? 10),
+    Math.max(1000, config.loginRateLimitWindowMs ?? 10 * 60 * 1000)
+  );
+  const writeRateLimiter = new SlidingWindowRateLimiter(
+    Math.max(10, config.writeRateLimitMaxPerMinute ?? 120),
+    60 * 1000
+  );
 
   const requestSessionMap = new WeakMap<FastifyRequest, AuthSession>();
+  const requestPrincipalMap = new WeakMap<FastifyRequest, AuthPrincipal>();
 
   function getRequestSession(req: FastifyRequest): AuthSession | null {
     const cached = requestSessionMap.get(req);
     if (cached) return cached;
 
-    // 1. 优先校验 HMAC 签名 HttpOnly Session Cookie
+    // 1. 优先校验 HMAC 签名 HttpOnly Session Cookie（同时校验会话撤销表）
     const cookies = parseCookieHeader(req.headers.cookie);
     const cookieSession = verifySessionToken(cookies[SESSION_COOKIE_NAME], sessionSecret);
     if (cookieSession) {
+      if (cookieSession.sessionId && repo.isSessionRevoked(cookieSession.sessionId)) {
+        return null;
+      }
       requestSessionMap.set(req, cookieSession);
       return cookieSession;
     }
 
-    // 2. 兼容标准 HTTP Basic Auth（供 curl / 运维脚本调用）
-    if (authGateEnabled) {
+    // 2. 兼容标准 HTTP Basic Auth（仅当配置 htpasswd 时供运维脚本调用）
+    if (config.authHtpasswdFile) {
       const basic = parseBasicAuthHeader(req.headers.authorization);
       if (
         basic &&
@@ -405,27 +444,217 @@ export async function createApp(
     return null;
   }
 
-  function isPublicAuthWhitelistPath(urlPath: string): boolean {
-    const pathname = urlPath.split('?')[0] || '/';
-    if (pathname === '/api/health') return true;
-    if (pathname.startsWith('/api/public/temp-files/')) return true;
-    if (
-      pathname === '/api/auth/me' ||
-      pathname === '/api/auth/login' ||
-      pathname === '/api/auth/dingtalk/login' ||
-      pathname === '/api/auth/dingtalk/bind-phone' ||
-      pathname === '/api/auth/logout'
-    ) {
-      return true;
+  function resolvePrincipal(req: FastifyRequest): AuthPrincipal {
+    const cached = requestPrincipalMap.get(req);
+    if (cached) return cached;
+
+    const session = getRequestSession(req);
+
+    // 1. 钉钉免登会话：默认仅授予 EMPLOYEE，高权角色严格来自经审计的 role_grants 表
+    if (session?.authType === 'dingtalk') {
+      const emp = session.employeeId
+        ? repo.getEmployee(config.appEnv, DEFAULT_TENANT_ID, session.employeeId)
+        : null;
+      const grants = [
+        ...(session.employeeId
+          ? repo.listRoleGrants({
+              tenantId: DEFAULT_TENANT_ID,
+              environment: config.appEnv,
+              subjectType: 'employee',
+              subjectId: session.employeeId,
+            })
+          : []),
+        ...(session.dingtalkUserId
+          ? repo.listRoleGrants({
+              tenantId: DEFAULT_TENANT_ID,
+              environment: config.appEnv,
+              subjectType: 'dingtalk_user',
+              subjectId: session.dingtalkUserId,
+            })
+          : []),
+      ];
+      const roles = normalizeRoles(['EMPLOYEE', ...grants.map((g) => g.role)]);
+      const scope: PrincipalScope =
+        grants.length > 0
+          ? mergeScopes(grants.map((g) => g.scope))
+          : {
+              legalEntityIds: emp ? [emp.legalEntityId] : [],
+              departmentIds: emp ? [emp.departmentId] : [],
+              allEntities: false,
+            };
+
+      const principal: AuthPrincipal = {
+        tenantId: DEFAULT_TENANT_ID,
+        environment: config.appEnv,
+        employeeId: session.employeeId ?? null,
+        username: null,
+        dingtalkUserId: session.dingtalkUserId ?? null,
+        displayName: emp?.name ?? session.displayName ?? session.employeeId ?? null,
+        roles,
+        scope,
+        sessionId: session.sessionId ?? null,
+        authType: 'dingtalk',
+      };
+      requestPrincipalMap.set(req, principal);
+      return principal;
     }
-    return false;
+
+    // 2. 账号密码会话：admin 兼容原有后台管理角色；普通密码账号仅获得 role_grants 显式授权
+    if (session?.authType === 'password') {
+      const username = session.username?.trim() || 'unknown';
+      const grants = repo.listRoleGrants({
+        tenantId: DEFAULT_TENANT_ID,
+        environment: config.appEnv,
+        subjectType: 'username',
+        subjectId: username,
+      });
+      const defaultAdminRoles: Role[] = session.isAdmin
+        ? ['SYSTEM_ADMIN', 'POLICY_ADMIN', 'FINANCE_REVIEWER', 'DEV_OPERATOR']
+        : [];
+      const roles = normalizeRoles([...defaultAdminRoles, ...grants.map((g) => g.role)]);
+      const scope: PrincipalScope = session.isAdmin
+        ? { legalEntityIds: [], departmentIds: [], allEntities: true }
+        : mergeScopes(grants.map((g) => g.scope));
+
+      const principal: AuthPrincipal = {
+        tenantId: DEFAULT_TENANT_ID,
+        environment: config.appEnv,
+        employeeId: null,
+        username,
+        dingtalkUserId: null,
+        displayName: session.displayName ?? username,
+        roles,
+        scope,
+        sessionId: session.sessionId ?? null,
+        authType: 'password',
+      };
+      requestPrincipalMap.set(req, principal);
+      return principal;
+    }
+
+    // 3. 仅隔离 Mock 环境且未启用 htpasswd 门禁时，允许本地演示/单元测试开放体验身份
+    if (config.appEnv === 'mock' && !authGateEnabled) {
+      const queryEmp =
+        req.method === 'GET' &&
+        req.query &&
+        typeof (req.query as Record<string, unknown>).emp === 'string'
+          ? String((req.query as Record<string, unknown>).emp).trim()
+          : '';
+      const headerEmp =
+        typeof req.headers['x-mock-employee-id'] === 'string' &&
+        req.headers['x-mock-employee-id'].trim()
+          ? req.headers['x-mock-employee-id'].trim()
+          : typeof req.headers['x-employee-id'] === 'string' &&
+              req.headers['x-employee-id'].trim()
+            ? req.headers['x-employee-id'].trim()
+            : '';
+      const mockEmpId = headerEmp || queryEmp || 'EMP-MOCK-001';
+      const emp = repo.getEmployee('mock', DEFAULT_TENANT_ID, mockEmpId);
+      const allowSystemAdmin =
+        !config.modelSettingsAdminRequired || req.headers['x-settings-admin'] === 'admin';
+      const roles: Role[] = allowSystemAdmin
+        ? [...ALL_ROLES]
+        : ['EMPLOYEE', 'FINANCE_REVIEWER', 'POLICY_ADMIN', 'DEV_OPERATOR'];
+      const principal: AuthPrincipal = {
+        tenantId: DEFAULT_TENANT_ID,
+        environment: 'mock',
+        employeeId: emp?.employeeId ?? mockEmpId,
+        username: null,
+        dingtalkUserId: null,
+        displayName: emp?.name ?? mockEmpId,
+        roles,
+        scope: {
+          legalEntityIds: emp ? [emp.legalEntityId] : [],
+          departmentIds: emp ? [emp.departmentId] : [],
+          allEntities: true,
+        },
+        sessionId: null,
+        authType: 'mock_open',
+      };
+      requestPrincipalMap.set(req, principal);
+      return principal;
+    }
+
+    throw new AppError('AUTH_ERROR', '请先登录账号密码，或在钉钉工作台免登打开', {
+      httpStatus: 401,
+    });
   }
 
-  // 双模统一访问门禁：启用 AUTH_HTPASSWD_FILE 后，所有非白名单 API 必须持有效钉钉免登会话或密码登录会话
+  function auditAction(
+    req: FastifyRequest,
+    principal: AuthPrincipal,
+    params: {
+      action: string;
+      objectType: string;
+      objectId?: string | null;
+      objectVersion?: string | null;
+      result: 'ALLOWED' | 'DENIED' | 'ERROR';
+      reason?: string | null;
+      metadata?: Record<string, unknown> | null;
+    }
+  ): void {
+    recordAuditEvent(repo, {
+      traceId: req.id,
+      principal,
+      ...params,
+    });
+  }
+
+  function requireAction(
+    req: FastifyRequest,
+    action: SecurityAction,
+    objectInfo?: { objectType: string; objectId?: string | null }
+  ): AuthPrincipal {
+    const principal = resolvePrincipal(req);
+    if (!canPerformAction(principal, action)) {
+      auditAction(req, principal, {
+        action,
+        objectType: objectInfo?.objectType ?? 'api',
+        objectId: objectInfo?.objectId ?? null,
+        result: 'DENIED',
+        reason: `当前角色 [${principal.roles.join(',') || 'NONE'}] 无权执行 ${action}`,
+      });
+      throw new AppError('FORBIDDEN_ERROR', `权限不足：当前身份无权执行操作 (${action})`);
+    }
+    return principal;
+  }
+
+  // 全站统一安全守卫：未声明路由默认拒绝 + CSRF 同源防护 + 写接口限流 + 非 Mock 强认证门禁
   app.addHook('onRequest', async (req, reply) => {
-    if (!authGateEnabled) return;
     if (!req.url.startsWith('/api/')) return;
-    if (isPublicAuthWhitelistPath(req.url)) return;
+    const pathname = req.url.split('?')[0] || '/';
+
+    if (!isRegisteredApiRoute(req.method, pathname)) {
+      return reply.status(403).send({
+        error: {
+          code: 'FORBIDDEN_ERROR',
+          message: '拒绝访问未注册或未授权的 API 路由',
+        },
+      });
+    }
+
+    assertSameOriginCsrf(req, {
+      trustedHttpsProxy: Boolean(config.mailboxTrustedHttpsProxy),
+    });
+
+    const isWriteMethod = !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
+    if (isWriteMethod && pathname !== '/api/auth/login') {
+      const rateKey = `${req.ip || 'local'}:${req.method}`;
+      const limit = writeRateLimiter.check(rateKey);
+      if (!limit.allowed) {
+        reply.header('Retry-After', String(limit.retryAfterSeconds));
+        return reply.status(429).send({
+          error: {
+            code: 'RATE_LIMITED',
+            message: '操作过于频繁，请稍后重试',
+          },
+        });
+      }
+      writeRateLimiter.record(rateKey);
+    }
+
+    if (isAuthExemptApiPath(req.method, pathname)) return;
+    if (!authGateEnabled) return;
 
     const session = getRequestSession(req);
     if (!session) {
@@ -438,24 +667,49 @@ export async function createApp(
     }
   });
 
-  // 统一把身份解析为服务端可信 ActorContext（钉钉免登态严格锁定本人，禁止前端伪造越权）
+  // 统一将 AuthPrincipal 派生为强绑定个人业务 ActorContext：
+  // 非 Mock 环境严禁读取客户端伪造头（x-mock-employee-id/?emp=）与回退首位员工，映射缺失立即拒绝。
   function resolveActor(req: FastifyRequest): ActorContext {
-    const session = getRequestSession(req);
-    if (session?.authType === 'dingtalk' && session.employeeId) {
-      const lockedEmp = repo.getEmployee(
-        config.appEnv,
-        DEFAULT_TENANT_ID,
-        session.employeeId
-      );
-      if (lockedEmp) {
-        return {
-          tenantId: lockedEmp.tenantId,
-          employeeId: lockedEmp.employeeId,
-          organizationId: lockedEmp.organizationId,
-          legalEntityId: lockedEmp.legalEntityId,
-          environment: config.appEnv,
-        };
+    const principal = resolvePrincipal(req);
+
+    if (config.appEnv !== 'mock') {
+      if (!principal.employeeId) {
+        throw new AppError(
+          'FORBIDDEN_ERROR',
+          '当前登录账号未关联本人员工映射，请从钉钉免登进入个人报销工作台'
+        );
       }
+      const emp = repo.getEmployee(config.appEnv, DEFAULT_TENANT_ID, principal.employeeId);
+      if (!emp) {
+        throw new AppError(
+          'FORBIDDEN_ERROR',
+          '当前员工尚未在系统建立有效映射或已停用，禁止回退默认身份'
+        );
+      }
+      return {
+        tenantId: emp.tenantId,
+        employeeId: emp.employeeId,
+        organizationId: emp.organizationId,
+        legalEntityId: emp.legalEntityId,
+        environment: config.appEnv,
+      };
+    }
+
+    if (principal.authType === 'dingtalk') {
+      if (!principal.employeeId) {
+        throw new AppError('FORBIDDEN_ERROR', '钉钉会话缺少员工映射');
+      }
+      const lockedEmp = repo.getEmployee('mock', DEFAULT_TENANT_ID, principal.employeeId);
+      if (!lockedEmp) {
+        throw new AppError('FORBIDDEN_ERROR', `员工映射不存在: ${principal.employeeId}`);
+      }
+      return {
+        tenantId: lockedEmp.tenantId,
+        employeeId: lockedEmp.employeeId,
+        organizationId: lockedEmp.organizationId,
+        legalEntityId: lockedEmp.legalEntityId,
+        environment: 'mock',
+      };
     }
 
     const queryEmp =
@@ -464,50 +718,61 @@ export async function createApp(
       typeof (req.query as Record<string, unknown>).emp === 'string'
         ? String((req.query as Record<string, unknown>).emp).trim()
         : '';
-    const requestedEmployeeId =
+    const headerEmp =
       typeof req.headers['x-mock-employee-id'] === 'string' &&
       req.headers['x-mock-employee-id'].trim()
         ? req.headers['x-mock-employee-id'].trim()
-        : queryEmp || 'EMP-MOCK-001';
+        : typeof req.headers['x-employee-id'] === 'string' &&
+            req.headers['x-employee-id'].trim()
+          ? req.headers['x-employee-id'].trim()
+          : '';
+    const requestedEmployeeId = headerEmp || queryEmp || principal.employeeId || 'EMP-MOCK-001';
 
-    if (config.appEnv === 'mock') {
-      const emp = repo.getEmployee('mock', DEFAULT_TENANT_ID, requestedEmployeeId);
-      if (!emp) {
-        throw new AppError(
-          'FORBIDDEN_ERROR',
-          `未授权的测试员工标识: ${requestedEmployeeId}`
-        );
+    const emp = repo.getEmployee('mock', DEFAULT_TENANT_ID, requestedEmployeeId);
+    if (!emp) {
+      throw new AppError(
+        'FORBIDDEN_ERROR',
+        `未授权的测试员工标识: ${requestedEmployeeId}`
+      );
+    }
+    return {
+      tenantId: emp.tenantId,
+      employeeId: emp.employeeId,
+      organizationId: emp.organizationId,
+      legalEntityId: emp.legalEntityId,
+      environment: 'mock',
+    };
+  }
+
+  function resolveAdminActor(principal: AuthPrincipal): ActorContext {
+    if (principal.employeeId) {
+      const emp = repo.getEmployee(config.appEnv, DEFAULT_TENANT_ID, principal.employeeId);
+      if (emp) {
+        return {
+          tenantId: emp.tenantId,
+          employeeId: emp.employeeId,
+          organizationId: emp.organizationId,
+          legalEntityId: emp.legalEntityId,
+          environment: config.appEnv,
+        };
       }
-      return {
-        tenantId: emp.tenantId,
-        employeeId: emp.employeeId,
-        organizationId: emp.organizationId,
-        legalEntityId: emp.legalEntityId,
-        environment: 'mock',
-      };
     }
-
-    const syncedEmployees = repo.listEmployees(config.appEnv, DEFAULT_TENANT_ID);
-    const matchedEmp =
-      syncedEmployees.find((e) => e.employeeId === requestedEmployeeId) ??
-      syncedEmployees[0];
-    if (matchedEmp) {
-      return {
-        tenantId: matchedEmp.tenantId,
-        employeeId: matchedEmp.employeeId,
-        organizationId: matchedEmp.organizationId,
-        legalEntityId: matchedEmp.legalEntityId,
-        environment: config.appEnv,
-      };
-    }
-
-    const syncedOrgs = repo.listOrganizations(config.appEnv, DEFAULT_TENANT_ID);
-    const firstOrg = syncedOrgs[0];
+    const firstOrg = repo.listOrganizations(config.appEnv, DEFAULT_TENANT_ID)[0];
     return {
       tenantId: DEFAULT_TENANT_ID,
-      employeeId: requestedEmployeeId,
-      organizationId: firstOrg?.organizationId ?? 'ORG-REAL-LOCAL',
-      legalEntityId: firstOrg?.legalEntityId ?? 'LE-REAL-LOCAL',
+      employeeId: principal.employeeId ?? principal.username ?? 'SYSTEM_ADMIN',
+      organizationId: firstOrg?.organizationId ?? 'ORG-SYSTEM',
+      legalEntityId: firstOrg?.legalEntityId ?? 'LE-SYSTEM',
+      environment: config.appEnv,
+    };
+  }
+
+  function buildSystemReadonlyActor(): ActorContext {
+    return {
+      tenantId: DEFAULT_TENANT_ID,
+      employeeId: 'SYSTEM_READONLY',
+      organizationId: 'ORG-SYSTEM',
+      legalEntityId: 'LE-SYSTEM',
       environment: config.appEnv,
     };
   }
@@ -562,17 +827,28 @@ export async function createApp(
     const session = getRequestSession(req);
     const authenticated = authGateEnabled ? Boolean(session) : true;
     const isDingTalk = session?.authType === 'dingtalk';
+    let principal: AuthPrincipal | null = null;
+    try {
+      if (authenticated) {
+        principal = resolvePrincipal(req);
+      }
+    } catch {
+      principal = null;
+    }
+    const roles: Role[] = principal?.roles ?? [];
+    const permissions = principal ? listAllowedActionsForPrincipal(principal) : [];
     return {
       authRequired: authGateEnabled,
       authenticated,
-      authType: session?.authType ?? (authGateEnabled ? null : 'open'),
-      username: session?.username ?? null,
-      employeeId: session?.employeeId ?? null,
-      displayName: session?.displayName ?? null,
-      isAdmin: authGateEnabled
-        ? Boolean(session?.isAdmin)
-        : req.headers['x-settings-admin'] === 'admin' || !config.modelSettingsAdminRequired,
-      canSwitchEmployee: !isDingTalk,
+      authType: principal?.authType ?? session?.authType ?? (authGateEnabled ? null : 'mock_open'),
+      username: principal?.username ?? session?.username ?? null,
+      employeeId: principal?.employeeId ?? session?.employeeId ?? null,
+      displayName: principal?.displayName ?? session?.displayName ?? null,
+      roles,
+      permissions,
+      scope: principal?.scope ?? null,
+      isAdmin: roles.includes('SYSTEM_ADMIN'),
+      canSwitchEmployee: config.appEnv === 'mock' && !isDingTalk,
       dingtalk: {
         enabled: dingtalkClient.isConfigured,
         corpId: config.dingtalkCorpId || null,
@@ -586,20 +862,87 @@ export async function createApp(
     if (!authGateEnabled) {
       return { ok: true, authType: 'open' };
     }
+    if (!config.authHtpasswdFile) {
+      throw new AppError('AUTH_ERROR', '当前环境未启用账号密码登录，请使用钉钉工作台免登');
+    }
     const { username, password } = loginPasswordSchema.parse(req.body ?? {});
-    const ok = verifyHtpasswdCredentials(config.authHtpasswdFile, username, password);
+    const userTrim = username.trim();
+    const rateKey = `login:${req.ip || 'local'}:${userTrim.toLowerCase()}`;
+    const rateCheck = loginRateLimiter.check(rateKey);
+    if (!rateCheck.allowed) {
+      reply.header('Retry-After', String(rateCheck.retryAfterSeconds));
+      recordAuditEvent(repo, {
+        traceId: req.id,
+        principal: {
+          tenantId: DEFAULT_TENANT_ID,
+          environment: config.appEnv,
+          employeeId: null,
+          username: userTrim,
+          dingtalkUserId: null,
+          roles: [],
+          scope: { legalEntityIds: [], departmentIds: [] },
+        },
+        action: 'auth:login_password',
+        objectType: 'session',
+        objectId: userTrim,
+        result: 'DENIED',
+        reason: '登录失败次数过多已触发限速',
+      });
+      throw new AppError('RATE_LIMITED', '登录失败次数过多，请稍后再试', { httpStatus: 429 });
+    }
+
+    const ok = verifyHtpasswdCredentials(config.authHtpasswdFile, userTrim, password);
     if (!ok) {
+      loginRateLimiter.record(rateKey);
+      recordAuditEvent(repo, {
+        traceId: req.id,
+        principal: {
+          tenantId: DEFAULT_TENANT_ID,
+          environment: config.appEnv,
+          employeeId: null,
+          username: userTrim,
+          dingtalkUserId: null,
+          roles: [],
+          scope: { legalEntityIds: [], departmentIds: [] },
+        },
+        action: 'auth:login_password',
+        objectType: 'session',
+        objectId: userTrim,
+        result: 'DENIED',
+        reason: '账号或密码不正确',
+      });
       throw new AppError('AUTH_ERROR', '账号或密码不正确');
     }
+
+    loginRateLimiter.reset(rateKey);
+    const sessionId = generateSessionId();
     const session: AuthSession = {
+      sessionId,
       authType: 'password',
-      username: username.trim(),
-      displayName: username.trim(),
-      isAdmin: username.trim() === 'admin',
+      username: userTrim,
+      displayName: userTrim,
+      isAdmin: userTrim === 'admin',
       exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
     };
     const token = signSessionToken(session, sessionSecret);
-    reply.header('Set-Cookie', buildSetSessionCookieHeader(token));
+    const secureCookie = isHttpsRequest(req, Boolean(config.mailboxTrustedHttpsProxy));
+    reply.header('Set-Cookie', buildSetSessionCookieHeader(token, SESSION_TTL_SECONDS, { secure: secureCookie }));
+    recordAuditEvent(repo, {
+      traceId: req.id,
+      principal: {
+        tenantId: DEFAULT_TENANT_ID,
+        environment: config.appEnv,
+        employeeId: null,
+        username: userTrim,
+        dingtalkUserId: null,
+        roles: session.isAdmin ? ['SYSTEM_ADMIN', 'POLICY_ADMIN', 'FINANCE_REVIEWER', 'DEV_OPERATOR'] : [],
+        scope: { legalEntityIds: [], departmentIds: [], allEntities: session.isAdmin },
+      },
+      action: 'auth:login_password',
+      objectType: 'session',
+      objectId: sessionId,
+      result: 'ALLOWED',
+    });
     return {
       ok: true,
       authType: 'password',
@@ -624,7 +967,9 @@ export async function createApp(
     });
 
     if (matched.matched && matched.employee) {
+      const sessionId = generateSessionId();
       const session: AuthSession = {
+        sessionId,
         authType: 'dingtalk',
         employeeId: matched.employee.employeeId,
         dingtalkUserId: dtUser.userid,
@@ -633,7 +978,28 @@ export async function createApp(
         exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
       };
       const token = signSessionToken(session, sessionSecret);
-      reply.header('Set-Cookie', buildSetSessionCookieHeader(token));
+      const secureCookie = isHttpsRequest(req, Boolean(config.mailboxTrustedHttpsProxy));
+      reply.header('Set-Cookie', buildSetSessionCookieHeader(token, SESSION_TTL_SECONDS, { secure: secureCookie }));
+      recordAuditEvent(repo, {
+        traceId: req.id,
+        principal: {
+          tenantId: DEFAULT_TENANT_ID,
+          environment: config.appEnv,
+          employeeId: matched.employee.employeeId,
+          username: null,
+          dingtalkUserId: dtUser.userid,
+          roles: ['EMPLOYEE'],
+          scope: {
+            legalEntityIds: [matched.employee.legalEntityId],
+            departmentIds: [matched.employee.departmentId],
+          },
+        },
+        action: 'auth:login_dingtalk',
+        objectType: 'session',
+        objectId: sessionId,
+        result: 'ALLOWED',
+        metadata: { matchedBy: matched.matchedBy },
+      });
       return {
         ok: true,
         needsPhoneBind: false,
@@ -645,6 +1011,7 @@ export async function createApp(
     // 签发 5 分钟短期一次性绑定令牌，仅绑定当前已通过钉钉验真的 userid
     const bindToken = signSessionToken(
       {
+        sessionId: generateSessionId(),
         authType: 'dingtalk',
         dingtalkUserId: dtUser.userid,
         displayName: dtUser.name,
@@ -668,7 +1035,12 @@ export async function createApp(
     }
     const { bindToken, phone } = dingtalkBindPhoneSchema.parse(req.body ?? {});
     const pending = verifySessionToken(bindToken, sessionSecret);
-    if (!pending || pending.authType !== 'dingtalk' || !pending.dingtalkUserId) {
+    if (
+      !pending ||
+      pending.authType !== 'dingtalk' ||
+      !pending.dingtalkUserId ||
+      (pending.sessionId && repo.isSessionRevoked(pending.sessionId))
+    ) {
       throw new AppError('AUTH_ERROR', '绑定令牌已过期，请在钉钉中刷新重试');
     }
 
@@ -707,7 +1079,18 @@ export async function createApp(
       throw new AppError('NOT_FOUND', '员工信息同步失败，请稍后重试');
     }
 
+    // 一次性绑定令牌用完立即撤销，防止重放
+    if (pending.sessionId) {
+      repo.revokeSession(
+        pending.sessionId,
+        new Date(pending.exp * 1000).toISOString(),
+        'bind_token_consumed'
+      );
+    }
+
+    const sessionId = generateSessionId();
     const session: AuthSession = {
+      sessionId,
       authType: 'dingtalk',
       employeeId: emp.employeeId,
       dingtalkUserId: pending.dingtalkUserId,
@@ -716,23 +1099,65 @@ export async function createApp(
       exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
     };
     const token = signSessionToken(session, sessionSecret);
-    reply.header('Set-Cookie', buildSetSessionCookieHeader(token));
+    const secureCookie = isHttpsRequest(req, Boolean(config.mailboxTrustedHttpsProxy));
+    reply.header('Set-Cookie', buildSetSessionCookieHeader(token, SESSION_TTL_SECONDS, { secure: secureCookie }));
+    recordAuditEvent(repo, {
+      traceId: req.id,
+      principal: {
+        tenantId: DEFAULT_TENANT_ID,
+        environment: config.appEnv,
+        employeeId: emp.employeeId,
+        username: null,
+        dingtalkUserId: pending.dingtalkUserId,
+        roles: ['EMPLOYEE'],
+        scope: { legalEntityIds: [emp.legalEntityId], departmentIds: [emp.departmentId] },
+      },
+      action: 'auth:dingtalk_bind_phone',
+      objectType: 'employee',
+      objectId: emp.employeeId,
+      result: 'ALLOWED',
+    });
     return {
       ok: true,
       employee: emp,
     };
   });
 
-  app.post('/api/auth/logout', async (_req, reply) => {
+  app.post('/api/auth/logout', async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
-    reply.header('Set-Cookie', buildClearSessionCookieHeader());
+    const session = getRequestSession(req);
+    if (session?.sessionId) {
+      repo.revokeSession(
+        session.sessionId,
+        new Date(session.exp * 1000).toISOString(),
+        'user_logout'
+      );
+      repo.purgeExpiredRevokedSessions();
+      recordAuditEvent(repo, {
+        traceId: req.id,
+        principal: {
+          tenantId: DEFAULT_TENANT_ID,
+          environment: config.appEnv,
+          employeeId: session.employeeId ?? null,
+          username: session.username ?? null,
+          dingtalkUserId: session.dingtalkUserId ?? null,
+          roles: [],
+          scope: { legalEntityIds: [], departmentIds: [] },
+        },
+        action: 'auth:logout',
+        objectType: 'session',
+        objectId: session.sessionId,
+        result: 'ALLOWED',
+      });
+    }
+    const secureCookie = isHttpsRequest(req, Boolean(config.mailboxTrustedHttpsProxy));
+    reply.header('Set-Cookie', buildClearSessionCookieHeader({ secure: secureCookie }));
     return { ok: true };
   });
 
   // 1. 健康检查与系统状态
-  app.get('/api/health', async (req) => {
-    const actor = resolveActor(req);
-    const capabilities = await service.getCapabilities(actor);
+  app.get('/api/health', async () => {
+    const capabilities = await service.getCapabilities(buildSystemReadonlyActor());
     return {
       ok: true,
       timestamp: new Date().toISOString(),
@@ -742,8 +1167,8 @@ export async function createApp(
   });
 
   app.get('/api/settings', async (req) => {
-    const actor = resolveActor(req);
-    const capabilities = await service.getCapabilities(actor);
+    const principal = resolvePrincipal(req);
+    const capabilities = await service.getCapabilities(resolveAdminActor(principal));
     return {
       environment: config.appEnv,
       isMock: config.appEnv === 'mock',
@@ -765,16 +1190,13 @@ export async function createApp(
       providers: service.getProviderHealth(),
       agentRuntime: agentRuntime.getRuntimeInfo(),
       modelSettings: modelSettings.summary(),
+      securityChecks: startupSecurity,
       capabilities,
     };
   });
 
-  function requireModelAdministrator(req: FastifyRequest) {
-    if (!config.modelSettingsAdminRequired) return;
-    const session = getRequestSession(req);
-    if (session?.isAdmin) return;
-    if (!authGateEnabled && req.headers['x-settings-admin'] === 'admin') return;
-    throw new AppError('FORBIDDEN_ERROR', '仅管理员可以查看或修改模型接口设置');
+  function requireModelAdministrator(req: FastifyRequest): AuthPrincipal {
+    return requireAction(req, 'settings:llm', { objectType: 'model_settings' });
   }
 
   app.get('/api/settings/llm', async (req, reply) => {
@@ -784,7 +1206,7 @@ export async function createApp(
   });
 
   app.put('/api/settings/llm', async (req, reply) => {
-    requireModelAdministrator(req);
+    const principal = requireModelAdministrator(req);
     const summary = modelSettings.save(modelSettingsPatchSchema.parse(req.body));
     const selected = modelSettings.current();
     const modelConfig = {
@@ -797,6 +1219,13 @@ export async function createApp(
     invoicePipeline.updateLlmConfig({ llmBaseUrl: selected.baseUrl, llmApiKey: selected.apiKey, llmModel: selected.model });
     agentRuntime = new ReimbursementAgentRuntime(repo, service, memoryService, { ...modelConfig, fetchImpl: options?.llmFetchImpl });
     Object.assign(config, { llmProvider: modelConfig.provider, llmBaseUrl: selected.baseUrl, llmApiKey: selected.apiKey, llmModel: selected.model });
+    auditAction(req, principal, {
+      action: 'settings:llm_update',
+      objectType: 'model_settings',
+      objectId: selected.model || 'disabled',
+      result: 'ALLOWED',
+      metadata: { enabled: selected.enabled, baseUrl: selected.baseUrl, model: selected.model },
+    });
     reply.header('Cache-Control', 'no-store');
     return summary;
   });
@@ -816,11 +1245,16 @@ export async function createApp(
   });
 
   // 2. 元数据查询
-  app.get('/api/metadata/employees', async () => {
+  app.get('/api/metadata/employees', async (req) => {
+    const principal = resolvePrincipal(req);
+    const allEmployees = repo.listEmployees(config.appEnv, DEFAULT_TENANT_ID);
+    const employees = canPerformAction(principal, 'metadata:list_all_employees')
+      ? allEmployees
+      : allEmployees.filter((e) => e.employeeId === principal.employeeId);
     return {
       environment: config.appEnv,
       isMock: config.appEnv === 'mock',
-      employees: repo.listEmployees(config.appEnv, DEFAULT_TENANT_ID),
+      employees,
     };
   });
 
@@ -861,20 +1295,80 @@ export async function createApp(
   });
 
   app.post('/api/metadata/sync', async (req) => {
-    const actor = resolveActor(req);
-    return service.syncMetadataFromFenbeitong(actor);
+    const principal = requireAction(req, 'metadata:sync', { objectType: 'metadata' });
+    const actor = resolveAdminActor(principal);
+    const res = await service.syncMetadataFromFenbeitong(actor);
+    auditAction(req, principal, {
+      action: 'metadata:sync',
+      objectType: 'metadata',
+      result: 'ALLOWED',
+    });
+    return res;
   });
 
   app.post('/api/fenbeitong/lookup-employee', async (req) => {
-    const actor = resolveActor(req);
+    const principal = requireAction(req, 'fenbeitong:lookup_employee', {
+      objectType: 'employee_mapping',
+    });
+    const actor = resolveAdminActor(principal);
     const body = lookupEmployeeSchema.parse(req.body ?? {});
-    return service.lookupAndSyncEmployee(actor, body);
+    const res = await service.lookupAndSyncEmployee(actor, body);
+    auditAction(req, principal, {
+      action: 'fenbeitong:lookup_employee',
+      objectType: 'employee_mapping',
+      objectId: res.syncedEmployeeId ?? null,
+      result: 'ALLOWED',
+      metadata: { found: res.lookup.found },
+    });
+    return res;
   });
 
-  app.post('/api/fenbeitong/login-link', async (req) => {
-    const actor = resolveActor(req);
+  app.post('/api/fenbeitong/login-link', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    reply.header('Pragma', 'no-cache');
+    const principal = resolvePrincipal(req);
     const body = loginLinkSchema.parse(req.body ?? {});
-    return service.generateFenbeitongLoginLink(actor, body);
+    const requestedDelegate = Boolean(
+      body.phone?.trim() || body.thirdUserId?.trim() || body.userCode?.trim()
+    );
+
+    if (requestedDelegate) {
+      const isSelfThirdId =
+        Boolean(body.thirdUserId?.trim()) &&
+        body.thirdUserId?.trim() === principal.employeeId &&
+        !body.phone?.trim() &&
+        !body.userCode?.trim();
+      if (!isSelfThirdId && !canPerformAction(principal, 'fenbeitong:login_link_delegate')) {
+        auditAction(req, principal, {
+          action: 'fenbeitong:login_link',
+          objectType: 'sso_link',
+          objectId: body.thirdUserId?.trim() || 'other',
+          result: 'DENIED',
+          reason: '普通员工禁止指定他人身份参数代生成分贝通免登链接',
+        });
+        throw new AppError(
+          'FORBIDDEN_ERROR',
+          '禁止代他人生成分贝通免登链接，普通员工仅可为本人签发免登跳转'
+        );
+      }
+    }
+
+    const actor = requestedDelegate ? resolveAdminActor(principal) : resolveActor(req);
+    const link = await service.generateFenbeitongLoginLink(
+      actor,
+      requestedDelegate ? body : {}
+    );
+    auditAction(req, principal, {
+      action: 'fenbeitong:login_link',
+      objectType: 'sso_link',
+      objectId: actor.employeeId,
+      result: 'ALLOWED',
+      metadata: {
+        delegated: requestedDelegate,
+        isMock: link.isMock,
+      },
+    });
+    return link;
   });
 
   app.get('/api/fenbeitong/expense-template', async (req) => {
@@ -907,16 +1401,20 @@ export async function createApp(
     return service.deleteExternalExpensesForTask(actor, id);
   });
 
-  // 一次性短时签名原件下载路由（仅在配置 PUBLIC_FILE_BASE_URL 后由分贝通 ocr_sync source_type=1 拉取，3 分钟过期、最多 2 次即销毁）
+  // 一次性短时签名原件下载路由（仅在配置 PUBLIC_FILE_BASE_URL 后由分贝通 ocr_sync source_type=1 拉取，短 TTL、有限次数即销毁、不可目录枚举）
   const handleTempFileDownload = async (
     req: FastifyRequest,
     reply: { header: (k: string, v: string) => unknown; send: (b: Buffer) => unknown }
   ) => {
     const { token } = req.params as { token: string };
+    if (!/^[0-9a-f]{64}$/.test(token)) {
+      throw new AppError('NOT_FOUND', '临时签名文件不存在或已过期');
+    }
     const file = service.consumeEphemeralFile(token);
     reply.header('Content-Type', file.mimeType);
-    reply.header('Cache-Control', 'no-store');
+    reply.header('Cache-Control', 'private, no-store');
     reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Robots-Tag', 'noindex, nofollow');
     reply.header(
       'Content-Disposition',
       `inline; filename="${encodeURIComponent(file.fileName)}"`
@@ -935,10 +1433,11 @@ export async function createApp(
     };
   });
 
-  app.post('/api/rules', async (req) => {
+  app.post('/api/rules', async (req, reply) => {
+    const principal = requireAction(req, 'rules:write', { objectType: 'classification_rule' });
     const body = createRuleBodySchema.parse(req.body);
     const cat = repo.getCategory(config.appEnv, body.categoryId);
-    if (!cat) {
+    if (!cat && config.appEnv === 'mock') {
       throw new AppError('VALIDATION_ERROR', `费用类别不存在: ${body.categoryId}`);
     }
     const rule = {
@@ -955,22 +1454,45 @@ export async function createApp(
       updatedAt: new Date().toISOString(),
     };
     repo.upsertClassificationRule(rule);
-    return { rule };
+    auditAction(req, principal, {
+      action: 'rules:upsert',
+      objectType: 'classification_rule',
+      objectId: rule.id,
+      objectVersion: rule.version,
+      result: 'ALLOWED',
+      metadata: { categoryId: rule.categoryId, enabled: rule.enabled },
+    });
+    return reply.status(201).send({ rule });
   });
 
   app.delete('/api/rules/:ruleId', async (req) => {
     const { ruleId } = req.params as { ruleId: string };
+    const principal = requireAction(req, 'rules:write', {
+      objectType: 'classification_rule',
+      objectId: ruleId,
+    });
     const deleted = repo.deleteClassificationRule(config.appEnv, ruleId);
     if (!deleted) {
       throw new AppError('NOT_FOUND', `分类规则不存在: ${ruleId}`);
     }
+    auditAction(req, principal, {
+      action: 'rules:delete',
+      objectType: 'classification_rule',
+      objectId: ruleId,
+      result: 'ALLOWED',
+    });
     return { deleted: true };
   });
 
-  app.get('/api/feedback', async () => {
+  app.get('/api/feedback', async (req) => {
+    const principal = resolvePrincipal(req);
+    const all = repo.listClassificationFeedback(config.appEnv, 100);
+    const feedback = canPerformAction(principal, 'feedback:read_all')
+      ? all
+      : all.filter((f) => f.employeeId === principal.employeeId);
     return {
       environment: config.appEnv,
-      feedback: repo.listClassificationFeedback(config.appEnv, 100),
+      feedback,
     };
   });
 
@@ -998,14 +1520,31 @@ export async function createApp(
   });
 
   app.delete('/api/tasks/:id', async (req) => {
+    const principal = resolvePrincipal(req);
     const actor = resolveActor(req);
     const { id } = req.params as { id: string };
-    return service.deleteTask(actor, id);
+    const res = service.deleteTask(actor, id);
+    auditAction(req, principal, {
+      action: res.archived ? 'task:archive' : 'task:delete',
+      objectType: 'reimbursement_task',
+      objectId: id,
+      result: 'ALLOWED',
+      metadata: { archived: res.archived },
+    });
+    return res;
   });
 
   app.delete('/api/tasks', async (req) => {
+    const principal = resolvePrincipal(req);
     const actor = resolveActor(req);
-    return service.clearAllTasks(actor);
+    const res = service.clearAllTasks(actor);
+    auditAction(req, principal, {
+      action: 'task:clear_all',
+      objectType: 'reimbursement_task',
+      result: 'ALLOWED',
+      metadata: res,
+    });
+    return res;
   });
 
   app.post('/api/tasks/:id/files', async (req, reply) => {
@@ -1183,7 +1722,8 @@ export async function createApp(
     return agentRuntime.getRuntimeInfo();
   });
 
-  app.post('/api/agent/test-connection', async () => {
+  app.post('/api/agent/test-connection', async (req) => {
+    requireAction(req, 'agent:test_connection', { objectType: 'agent_runtime' });
     return agentRuntime.testLlmConnection();
   });
 
@@ -1200,54 +1740,149 @@ export async function createApp(
     return agentRuntime.runTurn(actor, id, body.message);
   });
 
-  // M2：四层业务记忆与集团制度管理
+  // M2：四层业务记忆与集团制度管理（M1.5.1 RBAC + 不可变归属 + 审计）
   app.get('/api/memory', async (req) => {
-    const actor = resolveActor(req);
+    const principal = resolvePrincipal(req);
+    const actor = principal.employeeId ? resolveActor(req) : resolveAdminActor(principal);
+    const emp = principal.employeeId
+      ? repo.getEmployee(config.appEnv, DEFAULT_TENANT_ID, principal.employeeId)
+      : null;
+    const canViewPendingL3 = canPerformAction(principal, 'memory:review_l3');
     return {
       environment: config.appEnv,
-      ...memoryService.listMemoriesForUi(actor),
+      ...memoryService.listMemoriesForUi(actor, {
+        canViewPendingL3,
+        departmentId: emp?.departmentId ?? null,
+      }),
     };
   });
 
   app.post('/api/memory/personal', async (req, reply) => {
+    const principal = resolvePrincipal(req);
     const actor = resolveActor(req);
     const body = personalMemorySchema.parse(req.body);
     const memory = memoryService.savePersonalPreference(actor, body);
+    auditAction(req, principal, {
+      action: 'memory:upsert_l2',
+      objectType: 'agent_memory',
+      objectId: memory.id,
+      result: 'ALLOWED',
+    });
     return reply.status(201).send({ memory });
   });
 
   app.delete('/api/memory/personal', async (req) => {
+    const principal = resolvePrincipal(req);
     const actor = resolveActor(req);
     const clearedCount = memoryService.clearPersonalPreferences(actor);
+    auditAction(req, principal, {
+      action: 'memory:clear_l2',
+      objectType: 'agent_memory',
+      result: 'ALLOWED',
+      metadata: { clearedCount },
+    });
     return { clearedCount };
   });
 
   app.post('/api/memory/cases', async (req, reply) => {
+    const principal = resolvePrincipal(req);
     const actor = resolveActor(req);
     const body = deptCaseSchema.parse(req.body);
     const memory = memoryService.submitDeptCaseCandidate(actor, body);
+    auditAction(req, principal, {
+      action: 'memory:submit_l3_candidate',
+      objectType: 'agent_memory',
+      objectId: memory.id,
+      result: 'ALLOWED',
+      metadata: { departmentId: memory.departmentId },
+    });
     return reply.status(201).send({ memory });
   });
 
   app.post('/api/memory/cases/:id/review', async (req) => {
     const { id } = req.params as { id: string };
+    const principal = requireAction(req, 'memory:review_l3', {
+      objectType: 'agent_memory',
+      objectId: id,
+    });
     const body = reviewCaseSchema.parse(req.body);
-    const memory = memoryService.reviewDeptCase(id, body.approved);
-    return { memory };
+    const allowedDepartmentIds = principal.scope.allEntities
+      ? []
+      : principal.scope.departmentIds;
+    try {
+      const memory = memoryService.reviewDeptCase(id, body.approved, {
+        tenantId: principal.tenantId,
+        environment: principal.environment,
+        allowedDepartmentIds,
+      });
+      auditAction(req, principal, {
+        action: 'memory:review_l3',
+        objectType: 'agent_memory',
+        objectId: id,
+        objectVersion: memory.policyVersion,
+        result: 'ALLOWED',
+        metadata: { approved: body.approved, departmentId: memory.departmentId },
+      });
+      return { memory };
+    } catch (err) {
+      auditAction(req, principal, {
+        action: 'memory:review_l3',
+        objectType: 'agent_memory',
+        objectId: id,
+        result: 'DENIED',
+        reason: err instanceof Error ? err.message : '审核被拒',
+      });
+      throw err;
+    }
   });
 
   app.post('/api/memory/policies', async (req, reply) => {
-    const actor = resolveActor(req);
+    const principal = requireAction(req, 'memory:write_l4', {
+      objectType: 'agent_memory',
+    });
+    const actor = resolveAdminActor(principal);
     const body = policyBodySchema.parse(req.body);
     const memory = memoryService.upsertGroupPolicy(actor, body);
+    auditAction(req, principal, {
+      action: 'memory:upsert_l4_policy',
+      objectType: 'agent_memory',
+      objectId: memory.id,
+      objectVersion: memory.policyVersion,
+      result: 'ALLOWED',
+    });
     return reply.status(201).send({ memory });
   });
 
   app.delete('/api/memory/:id', async (req) => {
-    const actor = resolveActor(req);
+    const principal = resolvePrincipal(req);
+    const actor = principal.employeeId ? resolveActor(req) : resolveAdminActor(principal);
     const { id } = req.params as { id: string };
-    const deleted = memoryService.deleteMemoryForActor(actor, id);
-    return { deleted };
+    const allowedDepartmentIds = principal.scope.allEntities
+      ? []
+      : principal.scope.departmentIds;
+    try {
+      const deleted = memoryService.deleteMemoryForActor(actor, id, {
+        canDeleteL3: canPerformAction(principal, 'memory:delete_l3'),
+        canDeleteL4: canPerformAction(principal, 'memory:delete_l4'),
+        allowedDepartmentIds,
+      });
+      auditAction(req, principal, {
+        action: 'memory:delete',
+        objectType: 'agent_memory',
+        objectId: id,
+        result: 'ALLOWED',
+      });
+      return { deleted };
+    } catch (err) {
+      auditAction(req, principal, {
+        action: 'memory:delete',
+        objectType: 'agent_memory',
+        objectId: id,
+        result: 'DENIED',
+        reason: err instanceof Error ? err.message : '删除记忆被拒',
+      });
+      throw err;
+    }
   });
 
   app.post('/api/tasks/:id/validate', async (req) => {
@@ -1263,13 +1898,26 @@ export async function createApp(
   });
 
   app.post('/api/tasks/:id/confirm', async (req) => {
+    const principal = resolvePrincipal(req);
     const actor = resolveActor(req);
     const { id } = req.params as { id: string };
     const body = confirmTaskBodySchema.parse(req.body);
     const query = req.query as { sync?: string };
-    return service.confirmTask(actor, id, body, {
+    const result = await service.confirmTask(actor, id, body, {
       waitForExecution: query.sync !== 'false',
     });
+    auditAction(req, principal, {
+      action: 'task:confirm_push',
+      objectType: 'reimbursement_task',
+      objectId: id,
+      objectVersion: String(result.task.revision),
+      result: 'ALLOWED',
+      metadata: {
+        status: result.task.status,
+        idempotentReplay: result.idempotentReplay,
+      },
+    });
+    return result;
   });
 
   app.post('/api/tasks/:id/reconcile', async (req) => {
@@ -1296,7 +1944,8 @@ export async function createApp(
     };
   });
 
-  app.get('/api/logs', async () => {
+  app.get('/api/logs', async (req) => {
+    requireAction(req, 'logs:read_global', { objectType: 'api_call_log' });
     return {
       environment: config.appEnv,
       isMock: config.appEnv === 'mock',
@@ -1304,26 +1953,69 @@ export async function createApp(
     };
   });
 
-  // 5. 接口实验室（白名单操作，非任意 URL 代理）
-  app.get('/api/lab/operations', async () => {
+  // 5. 接口实验室（白名单操作，非任意 URL 代理；生产环境硬禁用所有写操作）
+  app.get('/api/lab/operations', async (req) => {
+    requireAction(req, 'lab:read', { objectType: 'lab' });
     return {
       environment: config.appEnv,
       isMock: config.appEnv === 'mock',
+      labWritesAllowed: startupSecurity.labWritesAllowed,
       operations: Object.entries(LAB_OPERATIONS).map(([key, meta]) => ({
         operation: key,
         ...meta,
+        disabledInProduction: config.appEnv === 'production' && meta.isWrite,
       })),
     };
   });
 
   app.post('/api/lab/:operation', async (req) => {
-    const actor = resolveActor(req);
     const { operation } = req.params as { operation: string };
+    const meta = LAB_OPERATIONS[operation];
+    if (!meta) {
+      const principal = requireAction(req, 'lab:read', { objectType: 'lab', objectId: operation });
+      auditAction(req, principal, {
+        action: 'lab:unknown_operation',
+        objectType: 'lab',
+        objectId: operation,
+        result: 'DENIED',
+      });
+      throw new AppError('VALIDATION_ERROR', `非法的接口实验室操作（不在白名单中）: ${operation}`);
+    }
+
+    const principal = requireAction(req, meta.isWrite ? 'lab:write' : 'lab:read', {
+      objectType: 'lab',
+      objectId: operation,
+    });
+
+    if (config.appEnv === 'production' && meta.isWrite) {
+      auditAction(req, principal, {
+        action: `lab:${operation}`,
+        objectType: 'lab',
+        objectId: operation,
+        result: 'DENIED',
+        reason: '生产环境硬禁用所有接口实验室写操作',
+      });
+      throw new AppError(
+        'FORBIDDEN_ERROR',
+        `生产环境已硬禁用接口实验室写操作 [${meta.label}]`
+      );
+    }
+
+    const actor = resolveAdminActor(principal);
     const body = labOperationBodySchema.parse(req.body ?? {});
-    return service.runLabOperation(actor, operation, body);
+    const res = await service.runLabOperation(actor, operation, body);
+    auditAction(req, principal, {
+      action: `lab:${operation}`,
+      objectType: 'lab',
+      objectId: operation,
+      result: res.success ? 'ALLOWED' : 'ERROR',
+      metadata: { isWrite: meta.isWrite, durationMs: res.durationMs },
+    });
+    return res;
   });
 
-  app.get('/api/lab/mock-fault', async () => {
+  app.get('/api/lab/mock-fault', async (req) => {
+    requireAction(req, 'lab:read', { objectType: 'lab_mock_fault' });
     const mock = service.getMockAdapterForTesting();
     return {
       supported: Boolean(mock),
@@ -1332,26 +2024,155 @@ export async function createApp(
   });
 
   app.post('/api/lab/mock-fault', async (req) => {
+    const principal = requireAction(req, 'lab:write', { objectType: 'lab_mock_fault' });
     const mock = service.getMockAdapterForTesting();
     if (!mock) {
       throw new AppError('FORBIDDEN_ERROR', '仅 MOCK 模式支持故障注入测试');
     }
     const body = mockFaultBodySchema.parse(req.body) as MockFaultConfig;
     mock.setFaultConfig(body);
+    auditAction(req, principal, {
+      action: 'lab:mock_fault',
+      objectType: 'lab_mock_fault',
+      result: 'ALLOWED',
+      metadata: { mode: body.mode, targetStep: body.targetStep },
+    });
     return { updated: true, faultConfig: mock.getFaultConfig() };
+  });
+
+  // 6. M1.5.1 RBAC 角色授权与不可删审计查询接口
+  const roleGrantBodySchema = z.object({
+    subjectType: z.enum(['employee', 'username', 'dingtalk_user']),
+    subjectId: z.string().trim().min(1).max(128),
+    role: z.enum(['EMPLOYEE', 'FINANCE_REVIEWER', 'POLICY_ADMIN', 'SYSTEM_ADMIN', 'DEV_OPERATOR']),
+    scope: z
+      .object({
+        legalEntityIds: z.array(z.string().trim().min(1)).default([]),
+        departmentIds: z.array(z.string().trim().min(1)).default([]),
+        allEntities: z.boolean().default(false),
+      })
+      .default({ legalEntityIds: [], departmentIds: [], allEntities: false }),
+  });
+
+  app.get('/api/security/audit-events', async (req) => {
+    requireAction(req, 'audit:read', { objectType: 'audit_events' });
+    const query = req.query as { actorId?: string; action?: string; limit?: string };
+    const limit = query.limit ? Number(query.limit) : 100;
+    return {
+      environment: config.appEnv,
+      events: repo.listAuditEvents({
+        tenantId: DEFAULT_TENANT_ID,
+        environment: config.appEnv,
+        actorId: query.actorId?.trim() || undefined,
+        action: query.action?.trim() || undefined,
+        limit: Number.isFinite(limit) ? limit : 100,
+      }),
+    };
+  });
+
+  app.get('/api/security/role-grants', async (req) => {
+    requireAction(req, 'roles:manage', { objectType: 'role_grants' });
+    const query = req.query as { includeRevoked?: string };
+    return {
+      environment: config.appEnv,
+      grants: repo.listRoleGrants({
+        tenantId: DEFAULT_TENANT_ID,
+        environment: config.appEnv,
+        includeRevoked: query.includeRevoked === 'true',
+      }),
+    };
+  });
+
+  app.post('/api/security/role-grants', async (req, reply) => {
+    const principal = requireAction(req, 'roles:manage', { objectType: 'role_grants' });
+    const body = roleGrantBodySchema.parse(req.body ?? {});
+    const now = new Date().toISOString();
+    const grant = repo.upsertRoleGrant({
+      id: `RG-${randomUUID().slice(0, 10).toUpperCase()}`,
+      tenantId: DEFAULT_TENANT_ID,
+      environment: config.appEnv,
+      subjectType: body.subjectType as RoleGrantSubjectType,
+      subjectId: body.subjectId,
+      role: body.role as Role,
+      scope: body.scope,
+      grantedBy: principal.employeeId ?? principal.username ?? 'SYSTEM_ADMIN',
+      revokedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    auditAction(req, principal, {
+      action: 'roles:grant',
+      objectType: 'role_grant',
+      objectId: grant.id,
+      result: 'ALLOWED',
+      metadata: {
+        subjectType: grant.subjectType,
+        subjectId: grant.subjectId,
+        role: grant.role,
+      },
+    });
+    return reply.status(201).send({ grant });
+  });
+
+  app.delete('/api/security/role-grants/:id', async (req) => {
+    const { id } = req.params as { id: string };
+    const principal = requireAction(req, 'roles:manage', {
+      objectType: 'role_grant',
+      objectId: id,
+    });
+    const revoked = repo.revokeRoleGrant(id);
+    if (!revoked) {
+      throw new AppError('NOT_FOUND', `角色授权记录不存在: ${id}`);
+    }
+    auditAction(req, principal, {
+      action: 'roles:revoke',
+      objectType: 'role_grant',
+      objectId: id,
+      result: 'ALLOWED',
+    });
+    return { revoked: true };
   });
 
   const invoicePool = new InvoicePoolService(repo, storage, invoicePipeline, service,
     new CredentialVault(config.mailboxEncryptionKeyPath),
     options?.mailboxConnector ?? new QqMailboxConnector(config.maxFileMb * 1024 * 1024),
     { maxFileBytes: config.maxFileMb * 1024 * 1024, maxPdfPages: config.maxPdfPages, maxFilesPerTask: config.maxFilesPerTask });
-  await registerInvoicePoolRoutes(app, invoicePool, (req) => {
-    const session = getRequestSession(req);
-    if (session?.authType === 'dingtalk' && session.employeeId &&
-        repo.getEmployee(config.appEnv, DEFAULT_TENANT_ID, session.employeeId)) return resolveActor(req);
-    if (config.appEnv === 'mock' && !authGateEnabled) return resolveActor(req);
-    throw new AppError('AUTH_ERROR', '请从钉钉工作台免登进入，完成本人身份关联后使用个人发票池');
-  }, config.mailboxTrustedHttpsProxy ?? false, config.mailboxAllowHttpBinding ?? false);
+  await registerInvoicePoolRoutes(
+    app,
+    invoicePool,
+    (req) => {
+      const session = getRequestSession(req);
+      if (
+        session?.authType === 'dingtalk' &&
+        session.employeeId &&
+        repo.getEmployee(config.appEnv, DEFAULT_TENANT_ID, session.employeeId)
+      ) {
+        return resolveActor(req);
+      }
+      if (config.appEnv === 'mock' && !authGateEnabled) return resolveActor(req);
+      throw new AppError(
+        'AUTH_ERROR',
+        '请从钉钉工作台免登进入，完成本人身份关联后使用个人发票池',
+        { httpStatus: 401 }
+      );
+    },
+    config.mailboxTrustedHttpsProxy ?? false,
+    startupSecurity.mailboxHttpBindingAllowed,
+    (req, action, result, objectId, reason) => {
+      try {
+        const principal = resolvePrincipal(req);
+        auditAction(req, principal, {
+          action,
+          objectType: 'personal_mailbox',
+          objectId: objectId ?? null,
+          result,
+          reason: reason ?? null,
+        });
+      } catch {
+        // 忽略未认证场景
+      }
+    }
+  );
 
   app.addHook('onClose', async () => {
     dingtalkBot.stop();
@@ -1394,10 +2215,14 @@ export function createIsolatedPublicFileServer(service: ReimbursementService): F
     reply: { header: (k: string, v: string) => unknown; send: (b: Buffer) => unknown }
   ) => {
     const { token } = req.params as { token: string };
+    if (!/^[0-9a-f]{64}$/.test(token)) {
+      throw new AppError('NOT_FOUND', '临时签名文件不存在或已过期');
+    }
     const file = service.consumeEphemeralFile(token);
     reply.header('Content-Type', file.mimeType);
-    reply.header('Cache-Control', 'no-store');
+    reply.header('Cache-Control', 'private, no-store');
     reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Robots-Tag', 'noindex, nofollow');
     reply.header(
       'Content-Disposition',
       `inline; filename="${encodeURIComponent(file.fileName)}"`

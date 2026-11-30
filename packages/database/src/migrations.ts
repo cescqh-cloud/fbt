@@ -325,3 +325,65 @@ CREATE TABLE IF NOT EXISTS message_outbox (
   UNIQUE(tenant_id, environment, dedupe_key)
 );
 `;
+
+export const SECURITY_RBAC_AUDIT_MIGRATION_ID = '003_security_rbac_audit';
+
+export const SECURITY_RBAC_AUDIT_SQL = `
+-- M1.5.1 安全加固：RBAC 角色授权表（经审计，按租户与环境隔离）
+CREATE TABLE IF NOT EXISTS role_grants (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  environment TEXT NOT NULL,
+  subject_type TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  scope_json TEXT NOT NULL DEFAULT '{}',
+  granted_by TEXT NOT NULL,
+  revoked_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(tenant_id, environment, subject_type, subject_id, role)
+);
+
+CREATE INDEX IF NOT EXISTS idx_role_grants_subject
+  ON role_grants(tenant_id, environment, subject_type, subject_id, revoked_at);
+
+-- M1.5.1 安全加固：不可由普通用户删除的独立审计事件表
+CREATE TABLE IF NOT EXISTS audit_events (
+  id TEXT PRIMARY KEY,
+  trace_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL,
+  environment TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  actor_roles_json TEXT NOT NULL DEFAULT '[]',
+  scope_json TEXT,
+  action TEXT NOT NULL,
+  object_type TEXT NOT NULL,
+  object_id TEXT,
+  object_version TEXT,
+  result TEXT NOT NULL,
+  reason TEXT,
+  metadata_json TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_events_env_time
+  ON audit_events(tenant_id, environment, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_events_actor
+  ON audit_events(tenant_id, environment, actor_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_events_action
+  ON audit_events(tenant_id, environment, action, created_at DESC);
+
+-- M1.5.1 安全加固：会话撤销表（登出或禁用员工后立即失效）
+CREATE TABLE IF NOT EXISTS revoked_sessions (
+  session_id TEXT PRIMARY KEY,
+  revoked_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  reason TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_revoked_sessions_exp
+  ON revoked_sessions(expires_at);
+`;

@@ -11,6 +11,8 @@ import {
   type AgentSessionRecord,
   type ApiCallLogRecord,
   type ApprovalStatus,
+  type AuditEventRecord,
+  type AuditResult,
   type ClassificationFeedback,
   type ClassificationRule,
   type EmployeeProfile,
@@ -21,13 +23,22 @@ import {
   type Invoice,
   type InvoiceFileRecord,
   type MemoryLayer,
+  type PrincipalScope,
   type ReimbursementDraft,
   type ReimbursementTaskRecord,
+  type Role,
+  type RoleGrantRecord,
+  type RoleGrantSubjectType,
   type StepStatus,
   type TaskStatus,
   type TaskStepRecord,
 } from '@ai-reimbursement/shared';
-import { INITIAL_SQLITE_MIGRATION_ID, INITIAL_SQLITE_SQL } from './migrations.js';
+import {
+  INITIAL_SQLITE_MIGRATION_ID,
+  INITIAL_SQLITE_SQL,
+  SECURITY_RBAC_AUDIT_MIGRATION_ID,
+  SECURITY_RBAC_AUDIT_SQL,
+} from './migrations.js';
 import { InvoicePoolRepository, INVOICE_POOL_SQL } from './invoice-pool-repository.js';
 import {
   buildMockCategories,
@@ -78,16 +89,23 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
   migrate(): void {
     this.db.exec(INITIAL_SQLITE_SQL);
     this.db.exec(INVOICE_POOL_SQL);
-    this.db.prepare('INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES (?, ?)')
-      .run('002_personal_invoice_pool', nowIso());
-    const existing = this.db
-      .prepare('SELECT id FROM schema_migrations WHERE id = ?')
-      .get(INITIAL_SQLITE_MIGRATION_ID) as { id: string } | undefined;
-    if (!existing) {
-      this.db
-        .prepare('INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)')
-        .run(INITIAL_SQLITE_MIGRATION_ID, nowIso());
+    this.db.exec(SECURITY_RBAC_AUDIT_SQL);
+
+    // 幂等增量添加 archived_at 列（兼容已有生产 SQLite 数据，绝不重建表）
+    const taskCols = this.db
+      .prepare('PRAGMA table_info(reimbursement_task)')
+      .all() as Array<{ name?: string }>;
+    if (!taskCols.some((c) => c.name === 'archived_at')) {
+      this.db.exec('ALTER TABLE reimbursement_task ADD COLUMN archived_at TEXT;');
     }
+
+    const appliedAt = nowIso();
+    const recordMigration = this.db.prepare(
+      'INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES (?, ?)'
+    );
+    recordMigration.run(INITIAL_SQLITE_MIGRATION_ID, appliedAt);
+    recordMigration.run('002_personal_invoice_pool', appliedAt);
+    recordMigration.run(SECURITY_RBAC_AUDIT_MIGRATION_ID, appliedAt);
   }
 
   seedMockDefaults(): void {
@@ -584,11 +602,15 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
     return row ? this.mapTask(row) : null;
   }
 
-  listTasks(actor: ActorContext): ReimbursementTaskRecord[] {
+  listTasks(
+    actor: ActorContext,
+    options?: { includeArchived?: boolean }
+  ): ReimbursementTaskRecord[] {
+    const archiveClause = options?.includeArchived ? '' : ' AND t.archived_at IS NULL';
     const rows = this.db
       .prepare(
         `${this.taskSummarySelectSql}
-         WHERE t.tenant_id = ? AND t.environment = ? AND t.employee_id = ?
+         WHERE t.tenant_id = ? AND t.environment = ? AND t.employee_id = ?${archiveClause}
          ORDER BY t.created_at DESC`
       )
       .all(actor.tenantId, actor.environment, actor.employeeId) as Array<
@@ -601,11 +623,44 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
     const rows = this.db
       .prepare(
         `${this.taskSummarySelectSql}
-         WHERE t.environment = ? AND t.status IN ('QUEUED', 'EXECUTING')
+         WHERE t.environment = ? AND t.archived_at IS NULL AND t.status IN ('QUEUED', 'EXECUTING')
          ORDER BY t.updated_at ASC`
       )
       .all(environment) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapTask(r));
+  }
+
+  archiveTask(taskId: string): boolean {
+    return this.withTransaction(() => {
+      const existing = this.getTask(taskId);
+      if (!existing) return false;
+      const now = nowIso();
+      // 同步将个人发票池中关联该任务的票据固化为已使用状态，防止归档后被重复选票
+      this.db
+        .prepare(
+          `UPDATE invoice_pool_asset
+           SET used_task_id = COALESCE(used_task_id, ?),
+               used_task_status = COALESCE(used_task_status, ?),
+               used_approval_status = COALESCE(used_approval_status, ?),
+               updated_at = ?
+           WHERE linked_task_id = ?`
+        )
+        .run(
+          existing.id,
+          existing.status,
+          existing.approvalStatus,
+          now,
+          existing.id
+        );
+      const res = this.db
+        .prepare(
+          `UPDATE reimbursement_task
+           SET archived_at = COALESCE(archived_at, ?), updated_at = ?
+           WHERE id = ?`
+        )
+        .run(now, now, taskId);
+      return Number(res.changes) > 0;
+    });
   }
 
   deleteTask(taskId: string): boolean {
@@ -1352,6 +1407,21 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
   }
 
   upsertAgentMemory(memory: AgentMemoryRecord): void {
+    const existing = this.getAgentMemory(memory.id);
+    if (existing) {
+      if (
+        existing.tenantId !== memory.tenantId ||
+        existing.environment !== memory.environment ||
+        existing.layer !== memory.layer ||
+        existing.ownerEmployeeId !== memory.ownerEmployeeId
+      ) {
+        throw new AppError(
+          'FORBIDDEN_ERROR',
+          '禁止跨租户、跨环境、跨层级或跨所有者覆盖已有记忆记录'
+        );
+      }
+    }
+
     const payload = {
       title: memory.title,
       summary: memory.summary,
@@ -1365,8 +1435,6 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
           policy_version, content_json, approved, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
-          layer = excluded.layer,
-          owner_employee_id = excluded.owner_employee_id,
           department_id = excluded.department_id,
           policy_version = excluded.policy_version,
           content_json = excluded.content_json,
@@ -1462,6 +1530,214 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
       )
       .run(tenantId, environment, ownerEmployeeId);
     return Number(res.changes);
+  }
+
+  // M1.5.1：RBAC 角色授权、不可删审计事件与会话撤销
+  listRoleGrants(filter: {
+    tenantId: string;
+    environment: Environment;
+    subjectType?: RoleGrantSubjectType;
+    subjectId?: string;
+    includeRevoked?: boolean;
+  }): RoleGrantRecord[] {
+    const clauses: string[] = ['tenant_id = ?', 'environment = ?'];
+    const params: Array<string> = [filter.tenantId, filter.environment];
+    if (filter.subjectType) {
+      clauses.push('subject_type = ?');
+      params.push(filter.subjectType);
+    }
+    if (filter.subjectId) {
+      clauses.push('subject_id = ?');
+      params.push(filter.subjectId);
+    }
+    if (!filter.includeRevoked) {
+      clauses.push('revoked_at IS NULL');
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM role_grants
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY created_at DESC`
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapRoleGrant(r));
+  }
+
+  upsertRoleGrant(grant: RoleGrantRecord): RoleGrantRecord {
+    this.db
+      .prepare(
+        `INSERT INTO role_grants (
+          id, tenant_id, environment, subject_type, subject_id, role,
+          scope_json, granted_by, revoked_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(tenant_id, environment, subject_type, subject_id, role) DO UPDATE SET
+          scope_json = excluded.scope_json,
+          granted_by = excluded.granted_by,
+          revoked_at = excluded.revoked_at,
+          updated_at = excluded.updated_at`
+      )
+      .run(
+        grant.id,
+        grant.tenantId,
+        grant.environment,
+        grant.subjectType,
+        grant.subjectId,
+        grant.role,
+        JSON.stringify(grant.scope ?? { legalEntityIds: [], departmentIds: [] }),
+        grant.grantedBy,
+        grant.revokedAt,
+        grant.createdAt,
+        grant.updatedAt
+      );
+    const row = this.db
+      .prepare(
+        `SELECT * FROM role_grants
+         WHERE tenant_id = ? AND environment = ? AND subject_type = ? AND subject_id = ? AND role = ?`
+      )
+      .get(
+        grant.tenantId,
+        grant.environment,
+        grant.subjectType,
+        grant.subjectId,
+        grant.role
+      ) as Record<string, unknown>;
+    return this.mapRoleGrant(row);
+  }
+
+  revokeRoleGrant(id: string): boolean {
+    const now = nowIso();
+    const res = this.db
+      .prepare(
+        `UPDATE role_grants
+         SET revoked_at = COALESCE(revoked_at, ?), updated_at = ?
+         WHERE id = ?`
+      )
+      .run(now, now, id);
+    return Number(res.changes) > 0;
+  }
+
+  insertAuditEvent(event: AuditEventRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO audit_events (
+          id, trace_id, tenant_id, environment, actor_id, actor_roles_json,
+          scope_json, action, object_type, object_id, object_version,
+          result, reason, metadata_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        event.id,
+        event.traceId,
+        event.tenantId,
+        event.environment,
+        event.actorId,
+        JSON.stringify(event.actorRoles ?? []),
+        event.scope ? JSON.stringify(event.scope) : null,
+        event.action,
+        event.objectType,
+        event.objectId,
+        event.objectVersion,
+        event.result,
+        event.reason,
+        event.metadata ? JSON.stringify(event.metadata) : null,
+        event.createdAt
+      );
+  }
+
+  listAuditEvents(filter: {
+    tenantId: string;
+    environment: Environment;
+    actorId?: string;
+    action?: string;
+    limit?: number;
+  }): AuditEventRecord[] {
+    const clauses: string[] = ['tenant_id = ?', 'environment = ?'];
+    const params: Array<string | number> = [filter.tenantId, filter.environment];
+    if (filter.actorId) {
+      clauses.push('actor_id = ?');
+      params.push(filter.actorId);
+    }
+    if (filter.action) {
+      clauses.push('action = ?');
+      params.push(filter.action);
+    }
+    const limit = Math.min(Math.max(filter.limit ?? 100, 1), 500);
+    params.push(limit);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM audit_events
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY created_at DESC
+         LIMIT ?`
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapAuditEvent(r));
+  }
+
+  revokeSession(sessionId: string, expiresAt: string, reason: string): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO revoked_sessions (session_id, revoked_at, expires_at, reason)
+         VALUES (?, ?, ?, ?)`
+      )
+      .run(sessionId, nowIso(), expiresAt, reason);
+  }
+
+  isSessionRevoked(sessionId: string): boolean {
+    const row = this.db
+      .prepare('SELECT session_id FROM revoked_sessions WHERE session_id = ?')
+      .get(sessionId) as { session_id?: string } | undefined;
+    return Boolean(row?.session_id);
+  }
+
+  purgeExpiredRevokedSessions(): number {
+    const res = this.db
+      .prepare('DELETE FROM revoked_sessions WHERE expires_at < ?')
+      .run(nowIso());
+    return Number(res.changes);
+  }
+
+  private mapRoleGrant(r: Record<string, unknown>): RoleGrantRecord {
+    const rawScope = JSON.parse(String(r.scope_json || '{}')) as Partial<PrincipalScope>;
+    return {
+      id: String(r.id),
+      tenantId: String(r.tenant_id),
+      environment: r.environment as Environment,
+      subjectType: r.subject_type as RoleGrantSubjectType,
+      subjectId: String(r.subject_id),
+      role: r.role as Role,
+      scope: {
+        legalEntityIds: Array.isArray(rawScope.legalEntityIds) ? rawScope.legalEntityIds : [],
+        departmentIds: Array.isArray(rawScope.departmentIds) ? rawScope.departmentIds : [],
+        allEntities: Boolean(rawScope.allEntities),
+      },
+      grantedBy: String(r.granted_by),
+      revokedAt: r.revoked_at ? String(r.revoked_at) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  private mapAuditEvent(r: Record<string, unknown>): AuditEventRecord {
+    return {
+      id: String(r.id),
+      traceId: String(r.trace_id),
+      tenantId: String(r.tenant_id),
+      environment: r.environment as Environment,
+      actorId: String(r.actor_id),
+      actorRoles: JSON.parse(String(r.actor_roles_json || '[]')) as Role[],
+      scope: r.scope_json ? (JSON.parse(String(r.scope_json)) as PrincipalScope) : null,
+      action: String(r.action),
+      objectType: String(r.object_type),
+      objectId: r.object_id ? String(r.object_id) : null,
+      objectVersion: r.object_version ? String(r.object_version) : null,
+      result: r.result as AuditResult,
+      reason: r.reason ? String(r.reason) : null,
+      metadata: r.metadata_json
+        ? (JSON.parse(String(r.metadata_json)) as Record<string, unknown>)
+        : null,
+      createdAt: String(r.created_at),
+    };
   }
 
   private mapAgentMemory(r: Record<string, unknown>): AgentMemoryRecord {
@@ -1607,6 +1883,7 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
       categoryName,
       totalAmount,
       invoiceCount,
+      archivedAt: r.archived_at ? String(r.archived_at) : null,
     };
   }
 

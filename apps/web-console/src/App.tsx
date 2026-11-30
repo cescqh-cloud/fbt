@@ -649,6 +649,24 @@ export function App() {
   const isMock = settings?.isMock ?? true;
   const env = settings?.environment ?? 'mock';
   const isDingTalkSession = authInfo?.authType === 'dingtalk';
+  const permissions = authInfo?.permissions ?? [];
+  const hasPerm = (action: string) => permissions.includes(action);
+  const canSwitchEmp = Boolean(authInfo?.canSwitchEmployee);
+  const canLookupEmployee = hasPerm('fenbeitong:lookup_employee');
+  const canSyncMetadata = hasPerm('metadata:sync');
+  const canReadGlobalLogs = hasPerm('logs:read_global');
+  const moreMenuChildren = [
+    { key: 'draft', icon: <FileDoneOutlined />, label: '多明细草稿' },
+    ...(hasPerm('rules:write')
+      ? [{ key: 'rules', icon: <SlidersOutlined />, label: '分类规则' }]
+      : []),
+    ...(hasPerm('settings:llm')
+      ? [{ key: 'settings', icon: <SettingOutlined />, label: '系统与模型' }]
+      : []),
+    ...(hasPerm('lab:read')
+      ? [{ key: 'lab', icon: <ExperimentOutlined />, label: '接口调试' }]
+      : []),
+  ];
   const currentEmployee =
     employees.find((e) => e.employeeId === selectedEmpId) ?? null;
 
@@ -658,7 +676,7 @@ export function App() {
   );
 
   const userMenuItems = [
-    ...(!isDingTalkSession
+    ...(canSwitchEmp
       ? [
           {
             key: 'switch',
@@ -666,22 +684,22 @@ export function App() {
             label: '切换报销人',
             onClick: () => setSwitchEmpOpen(true),
           },
-          ...(!isMock
-            ? [
-                {
-                  key: 'lookup',
-                  icon: <SearchOutlined />,
-                  label: '手机号查本人账号',
-                  onClick: () => {
-                    setLookupResult(null);
-                    setLookupOpen(true);
-                  },
-                },
-              ]
-            : []),
         ]
       : []),
-    ...(!isMock
+    ...(!isMock && canLookupEmployee
+      ? [
+          {
+            key: 'lookup',
+            icon: <SearchOutlined />,
+            label: '手机号查分贝通账号',
+            onClick: () => {
+              setLookupResult(null);
+              setLookupOpen(true);
+            },
+          },
+        ]
+      : []),
+    ...(!isMock && canSyncMetadata
       ? [
           {
             key: 'sync',
@@ -781,12 +799,7 @@ export function App() {
                   key: 'more',
                   icon: <SettingOutlined />,
                   label: '更多管理',
-                  children: [
-                    { key: 'draft', icon: <FileDoneOutlined />, label: '多明细草稿' },
-                    { key: 'rules', icon: <SlidersOutlined />, label: '分类规则' },
-                    { key: 'settings', icon: <SettingOutlined />, label: '系统与模型' },
-                    { key: 'lab', icon: <ExperimentOutlined />, label: '接口调试' },
-                  ],
+                  children: moreMenuChildren,
                 },
               ]}
             />
@@ -1048,7 +1061,7 @@ export function App() {
                 onOpenFenbeitongJump={handleOpenJumpModal}
               />
             )}
-            {activeKey === 'memory' && <MemoryPage />}
+            {activeKey === 'memory' && <MemoryPage permissions={permissions} />}
             {activeKey === 'lab' && <ApiLabPage isMock={isMock} />}
             {activeKey === 'rules' && (
               <RulesPage categories={categories} isMock={isMock} />
@@ -1058,6 +1071,7 @@ export function App() {
                 tasks={tasks}
                 selectedTaskDetail={activeTaskDetail}
                 isMock={isMock}
+                canReadGlobalLogs={canReadGlobalLogs}
                 onSelectTask={async (id) => {
                   await handleSelectTask(id);
                   setActiveKey('workbench');
@@ -1260,12 +1274,7 @@ export function App() {
                   key: 'more',
                   icon: <SettingOutlined />,
                   label: '更多管理',
-                  children: [
-                    { key: 'draft', icon: <FileDoneOutlined />, label: '多明细草稿' },
-                    { key: 'rules', icon: <SlidersOutlined />, label: '分类规则' },
-                    { key: 'settings', icon: <SettingOutlined />, label: '系统与模型' },
-                    { key: 'lab', icon: <ExperimentOutlined />, label: '接口调试' },
-                  ],
+                  children: moreMenuChildren,
                 },
               ]}
             />

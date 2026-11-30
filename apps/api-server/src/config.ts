@@ -41,8 +41,16 @@ export interface ServerConfig {
   mailboxEncryptionKeyPath?: string;
   /** 仅在本机反向代理覆盖 X-Forwarded-Proto 后显式启用。 */
   mailboxTrustedHttpsProxy?: boolean;
-  /** 用户明确选择在 HTTP 入口开放本人邮箱绑定。 */
+  /** 默认关闭；仅当运维明确选择保持现有 HTTP 入口并显式配置 MAILBOX_ALLOW_HTTP_BINDING=true 时允许本人 HTTP 绑定邮箱。 */
   mailboxAllowHttpBinding?: boolean;
+  /** 允许模型管理访问的额外内网主机白名单（逗号分隔，例如 "10.0.1.5,llm.corp.internal"） */
+  llmAllowedIntranetHosts?: string[];
+  /** 登录失败限速：窗口内最大失败次数 */
+  loginRateLimitMaxAttempts?: number;
+  /** 登录失败限速：时间窗口（毫秒） */
+  loginRateLimitWindowMs?: number;
+  /** 写接口每分钟请求限流上限 */
+  writeRateLimitMaxPerMinute?: number;
   modelSettingsAdminRequired: boolean;
   maxFileMb: number;
   maxFilesPerTask: number;
@@ -161,6 +169,22 @@ export function loadConfigFromEnv(
       (databaseUrl === ':memory:' ? undefined : resolve(dirname(databaseUrl.replace(/^file:/, '')), 'mailbox-secrets', 'vault.key')),
     mailboxTrustedHttpsProxy: overrides?.mailboxTrustedHttpsProxy ?? process.env.MAILBOX_TRUSTED_HTTPS_PROXY === 'true',
     mailboxAllowHttpBinding: overrides?.mailboxAllowHttpBinding ?? process.env.MAILBOX_ALLOW_HTTP_BINDING === 'true',
+    llmAllowedIntranetHosts:
+      overrides?.llmAllowedIntranetHosts ??
+      (process.env.LLM_ALLOWED_INTRANET_HOSTS
+        ? process.env.LLM_ALLOWED_INTRANET_HOSTS.split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : []),
+    loginRateLimitMaxAttempts:
+      overrides?.loginRateLimitMaxAttempts ??
+      Number(process.env.LOGIN_RATE_LIMIT_MAX_ATTEMPTS ?? 10),
+    loginRateLimitWindowMs:
+      overrides?.loginRateLimitWindowMs ??
+      Number(process.env.LOGIN_RATE_LIMIT_WINDOW_MS ?? 10 * 60 * 1000),
+    writeRateLimitMaxPerMinute:
+      overrides?.writeRateLimitMaxPerMinute ??
+      Number(process.env.WRITE_RATE_LIMIT_MAX_PER_MINUTE ?? 120),
     modelSettingsAdminRequired: overrides?.modelSettingsAdminRequired ??
       (process.env.MODEL_SETTINGS_ADMIN_REQUIRED ? process.env.MODEL_SETTINGS_ADMIN_REQUIRED === 'true' : appEnv !== 'mock'),
     maxFileMb: overrides?.maxFileMb ?? Number(process.env.MAX_FILE_MB ?? 20),

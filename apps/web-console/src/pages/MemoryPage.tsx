@@ -30,7 +30,14 @@ import { api } from '../api';
 
 const { Text } = Typography;
 
-export function MemoryPage() {
+interface MemoryPageProps {
+  permissions?: string[];
+}
+
+export function MemoryPage({ permissions = [] }: MemoryPageProps) {
+  const canWritePolicy = permissions.includes('memory:write_l4');
+  const canReviewCase = permissions.includes('memory:review_l3');
+  const canDeleteCase = permissions.includes('memory:delete_l3');
   const [policies, setPolicies] = useState<AgentMemoryRecord[]>([]);
   const [policySearch, setPolicySearch] = useState('');
   const [deptCases, setDeptCases] = useState<AgentMemoryRecord[]>([]);
@@ -179,16 +186,18 @@ export function MemoryPage() {
                       value={policySearch}
                       onChange={(e) => setPolicySearch(e.target.value)}
                     />
-                    <Button
-                      type="primary"
-                      icon={<PlusOutlined />}
-                      onClick={() => {
-                        policyForm.setFieldsValue({ policyVersion: 'GROUP-VOUCHER-2026.1' });
-                        setPolicyModal(true);
-                      }}
-                    >
-                      新增集团制度条款
-                    </Button>
+                    {canWritePolicy && (
+                      <Button
+                        type="primary"
+                        icon={<PlusOutlined />}
+                        onClick={() => {
+                          policyForm.setFieldsValue({ policyVersion: 'GROUP-VOUCHER-2026.1' });
+                          setPolicyModal(true);
+                        }}
+                      >
+                        新增集团制度条款
+                      </Button>
+                    )}
                   </div>
                   <Table
                     size="small"
@@ -303,30 +312,38 @@ export function MemoryPage() {
                         render: (ok: boolean) =>
                           ok ? <Tag color="green">财务已审核</Tag> : <Tag color="gold">待财务审核</Tag>,
                       },
-                      {
-                        title: '财务操作',
-                        width: 180,
-                        render: (_, rec) => (
-                          <Space>
-                            <Button
-                              size="small"
-                              type={rec.approved ? 'default' : 'primary'}
-                              onClick={() => handleReviewCase(rec.id, !rec.approved)}
-                            >
-                              {rec.approved ? '撤销生效' : '审核通过'}
-                            </Button>
-                            <Popconfirm
-                              title="删除该案例？"
-                              onConfirm={async () => {
-                                await api.deleteMemory(rec.id);
-                                loadAll();
-                              }}
-                            >
-                              <Button danger size="small" icon={<DeleteOutlined />} />
-                            </Popconfirm>
-                          </Space>
-                        ),
-                      },
+                      ...(canReviewCase || canDeleteCase
+                        ? [
+                            {
+                              title: '财务操作',
+                              width: 180,
+                              render: (_: unknown, rec: AgentMemoryRecord) => (
+                                <Space>
+                                  {canReviewCase && (
+                                    <Button
+                                      size="small"
+                                      type={rec.approved ? 'default' : 'primary'}
+                                      onClick={() => handleReviewCase(rec.id, !rec.approved)}
+                                    >
+                                      {rec.approved ? '撤销生效' : '审核通过'}
+                                    </Button>
+                                  )}
+                                  {canDeleteCase && (
+                                    <Popconfirm
+                                      title="删除该案例？"
+                                      onConfirm={async () => {
+                                        await api.deleteMemory(rec.id);
+                                        loadAll();
+                                      }}
+                                    >
+                                      <Button danger size="small" icon={<DeleteOutlined />} />
+                                    </Popconfirm>
+                                  )}
+                                </Space>
+                              ),
+                            },
+                          ]
+                        : []),
                     ]}
                   />
 

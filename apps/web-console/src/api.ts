@@ -20,8 +20,10 @@ import type {
   PoolInvoiceView,
   PoolInvoiceData,
   MailboxStatusResponse,
+  PrincipalScope,
   ReimbursementDraft,
   ReimbursementTaskRecord,
+  Role,
   TaskStepRecord,
   ValidationResult,
 } from '@ai-reimbursement/shared';
@@ -205,10 +207,13 @@ export interface LabOperationMeta {
 export interface AuthMeResponse {
   authRequired: boolean;
   authenticated: boolean;
-  authType: 'dingtalk' | 'password' | 'open' | null;
+  authType: 'dingtalk' | 'password' | 'open' | 'mock_open' | null;
   username: string | null;
   employeeId: string | null;
   displayName: string | null;
+  roles?: Role[];
+  permissions?: string[];
+  scope?: PrincipalScope | null;
   isAdmin: boolean;
   canSwitchEmployee: boolean;
   dingtalk: {

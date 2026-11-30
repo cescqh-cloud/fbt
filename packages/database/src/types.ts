@@ -4,6 +4,7 @@ import type {
   AgentSessionRecord,
   ApiCallLogRecord,
   ApprovalStatus,
+  AuditEventRecord,
   ClassificationFeedback,
   ClassificationRule,
   ConfirmationSummary,
@@ -17,6 +18,8 @@ import type {
   MemoryLayer,
   ReimbursementDraft,
   ReimbursementTaskRecord,
+  RoleGrantRecord,
+  RoleGrantSubjectType,
   StepStatus,
   TaskStatus,
   TaskStepRecord,
@@ -94,9 +97,13 @@ export interface ReimbursementRepository {
   // 任务与草稿
   createTaskWithDraft(task: ReimbursementTaskRecord, draft: ReimbursementDraft): void;
   getTask(taskId: string): ReimbursementTaskRecord | null;
-  listTasks(actor: ActorContext): ReimbursementTaskRecord[];
+  listTasks(
+    actor: ActorContext,
+    options?: { includeArchived?: boolean }
+  ): ReimbursementTaskRecord[];
   listUnfinishedTasks(environment: Environment): ReimbursementTaskRecord[];
   deleteTask(taskId: string): boolean;
+  archiveTask(taskId: string): boolean;
   updateTaskStatus(
     taskId: string,
     status: TaskStatus,
@@ -215,4 +222,28 @@ export interface ReimbursementRepository {
     environment: Environment,
     ownerEmployeeId: string
   ): number;
+
+  // M1.5.1：RBAC 角色授权、不可删审计事件与会话撤销
+  listRoleGrants(filter: {
+    tenantId: string;
+    environment: Environment;
+    subjectType?: RoleGrantSubjectType;
+    subjectId?: string;
+    includeRevoked?: boolean;
+  }): RoleGrantRecord[];
+  upsertRoleGrant(grant: RoleGrantRecord): RoleGrantRecord;
+  revokeRoleGrant(id: string): boolean;
+
+  insertAuditEvent(event: AuditEventRecord): void;
+  listAuditEvents(filter: {
+    tenantId: string;
+    environment: Environment;
+    actorId?: string;
+    action?: string;
+    limit?: number;
+  }): AuditEventRecord[];
+
+  revokeSession(sessionId: string, expiresAt: string, reason: string): void;
+  isSessionRevoked(sessionId: string): boolean;
+  purgeExpiredRevokedSessions(): number;
 }

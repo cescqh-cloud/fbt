@@ -47,11 +47,114 @@ export function normalizeModelBaseUrl(value: string): string {
 }
 
 function isLoopback(baseUrl: string): boolean {
-  try { return ['localhost', '127.0.0.1', '[::1]'].includes(new URL(baseUrl).hostname); } catch { return false; }
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  } catch {
+    return false;
+  }
 }
 
-function validateConnection(config: ModelConnectionConfig, requireModel: boolean) {
+function stripBrackets(hostname: string): string {
+  const lower = hostname.toLowerCase().trim();
+  return lower.startsWith('[') && lower.endsWith(']') ? lower.slice(1, -1) : lower;
+}
+
+function isCloudMetadataHost(host: string): boolean {
+  return (
+    host === '169.254.169.254' ||
+    host === '100.100.100.200' ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata' ||
+    host === 'fd00:ec2::254' ||
+    host.startsWith('169.254.')
+  );
+}
+
+function isPrivateOrIntranetHost(host: string): boolean {
+  if (host === '0.0.0.0' || host === '::' || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true;
+  }
+  // IPv4 私网段检查
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (a === 10) return true; // 10.0.0.0/8
+    if (a === 127) return false; // loopback 由 isLoopback 单独放行
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+    if (a === 169 && b === 254) return true; // link-local / metadata
+    if (a === 0) return true;
+  }
+  // IPv6 私网/ULA/链路本地
+  if (host.includes(':')) {
+    if (
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80:') ||
+      host.startsWith('::ffff:10.') ||
+      host.startsWith('::ffff:192.168.') ||
+      host.startsWith('::ffff:169.254.')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 模型管理 URL 出站 SSRF 防护策略：
+ * - 始终阻断云元数据段（169.254.0.0/16、100.100.100.200、metadata.google.internal 等）；
+ * - 允许本机 loopback（支持本地部署模型服务）；
+ * - 私网/内网主机仅在 allowedIntranetHosts 显式白名单中放行；
+ * - 非本机非白名单公网主机强制要求 HTTPS（防止明文外发 API Key）。
+ */
+export function validateOutboundModelBaseUrl(
+  baseUrl: string,
+  allowedIntranetHosts: readonly string[] = []
+): void {
+  if (!baseUrl) return;
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    invalid('请填写有效的 HTTP(S) 接口地址');
+  }
+  const host = stripBrackets(url.hostname);
+  const allowSet = new Set(allowedIntranetHosts.map((h) => stripBrackets(h)).filter(Boolean));
+
+  if (isCloudMetadataHost(host)) {
+    invalid('禁止访问云元数据或链路本地保留地址');
+  }
+
+  if (isLoopback(baseUrl)) {
+    return;
+  }
+
+  if (allowSet.has(host)) {
+    return;
+  }
+
+  if (isPrivateOrIntranetHost(host)) {
+    invalid(
+      `接口地址主机「${host}」属于受限内网地址，须在服务端配置 LLM_ALLOWED_INTRANET_HOSTS 白名单后方可访问`
+    );
+  }
+
+  if (url.protocol !== 'https:') {
+    invalid('公网模型接口必须使用 HTTPS 协议，禁止明文 HTTP 传输 API Key');
+  }
+}
+
+function validateConnection(
+  config: ModelConnectionConfig,
+  requireModel: boolean,
+  allowedIntranetHosts: readonly string[] = []
+) {
   if (!config.baseUrl) invalid('请填写接口地址 Base URL');
+  validateOutboundModelBaseUrl(config.baseUrl, allowedIntranetHosts);
   if (requireModel && !config.model) invalid('请填写模型名称');
   if (!config.apiKey && !isLoopback(config.baseUrl)) invalid('非本机接口必须填写 API Key');
 }
@@ -61,8 +164,14 @@ export class ModelSettingsStore {
   private source: 'environment' | 'settings' = 'environment';
   private updatedAt: string | null = null;
   private loadError = false;
+  private readonly allowedIntranetHosts: readonly string[];
 
-  constructor(initial: ModelConnectionConfig, private readonly filePath?: string) {
+  constructor(
+    initial: ModelConnectionConfig,
+    private readonly filePath?: string,
+    allowedIntranetHosts: readonly string[] = []
+  ) {
+    this.allowedIntranetHosts = allowedIntranetHosts;
     this.selected = Object.freeze({ ...initial, baseUrl: normalizeModelBaseUrl(initial.baseUrl) });
     if (!filePath || !existsSync(filePath)) return;
     this.source = 'settings';
@@ -70,7 +179,7 @@ export class ModelSettingsStore {
       const stored = storedSchema.parse(JSON.parse(readFileSync(filePath, 'utf8')));
       const patch = modelSettingsPatchSchema.parse({ enabled: stored.enabled, baseUrl: stored.baseUrl, apiKey: stored.apiKey, model: stored.model });
       const selected = { enabled: patch.enabled!, baseUrl: normalizeModelBaseUrl(patch.baseUrl!), apiKey: patch.apiKey!, model: patch.model! };
-      if (selected.enabled) validateConnection(selected, true);
+      if (selected.enabled) validateConnection(selected, true, this.allowedIntranetHosts);
       this.selected = Object.freeze(selected);
       this.updatedAt = stored.updatedAt;
     } catch {
@@ -98,6 +207,9 @@ export class ModelSettingsStore {
   resolve(input: ModelSettingsPatch, action: 'save' | 'test' | 'models' = 'save'): Readonly<ModelConnectionConfig> {
     const patch = modelSettingsPatchSchema.parse(input);
     const baseUrl = patch.baseUrl === undefined ? this.selected.baseUrl : normalizeModelBaseUrl(patch.baseUrl);
+    if (baseUrl) {
+      validateOutboundModelBaseUrl(baseUrl, this.allowedIntranetHosts);
+    }
     const suppliedKey = patch.apiKey?.trim() || '';
     if (patch.clearApiKey && suppliedKey) invalid('请在填写新密钥和清空密钥中选择一种操作');
     if (baseUrl !== this.selected.baseUrl && this.selected.apiKey && !suppliedKey && !patch.clearApiKey) {
@@ -109,7 +221,7 @@ export class ModelSettingsStore {
       model: patch.model ?? this.selected.model,
       apiKey: suppliedKey || (patch.clearApiKey ? '' : this.selected.apiKey),
     });
-    if (selected.enabled || action !== 'save') validateConnection(selected, action !== 'models');
+    if (selected.enabled || action !== 'save') validateConnection(selected, action !== 'models', this.allowedIntranetHosts);
     return selected;
   }
 
