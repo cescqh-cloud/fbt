@@ -826,3 +826,63 @@ export interface AdminQualityReport {
     avgLatencyMs: number;
   };
 }
+
+export interface ModelGatewayChatMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string | null;
+  tool_call_id?: string;
+  tool_calls?: Array<{
+    id: string;
+    type: 'function';
+    function: { name: string; arguments: string };
+  }>;
+}
+
+export interface ModelGatewayChatRequest {
+  actor: ActorContext;
+  taskId?: string | null;
+  traceId?: string;
+  promptVersion: string;
+  messages: ModelGatewayChatMessage[];
+  tools?: Array<Record<string, unknown>>;
+  toolChoice?: 'auto' | 'none';
+  responseFormat?: { type: 'json_object' };
+  temperature?: number;
+  reasoningEffort?: 'low' | 'medium' | 'high';
+  timeoutMs?: number;
+  deadlineAtMs?: number;
+  maxTotalTokensInTurn?: number;
+  usedTokensInTurn?: number;
+}
+
+export interface ModelGatewayChatResult {
+  ok: boolean;
+  status: ModelUsageStatus;
+  traceId: string;
+  model: string | null;
+  provider: string;
+  content: string | null;
+  toolCalls: Array<{
+    id: string;
+    type: 'function';
+    function: { name: string; arguments: string };
+  }>;
+  usage: {
+    inputTokens: number | null;
+    outputTokens: number | null;
+    cachedTokens: number | null;
+    source: 'provider' | 'estimated' | 'unknown';
+  };
+  costEstimateCny: number | null;
+  costEstimateSource: 'configured_rate' | 'unknown';
+  latencyMs: number;
+  fallbackReason: string | null;
+}
+
+export interface ModelGatewayInterface {
+  isReady(): boolean;
+  getModelName(): string | null;
+  getProviderName(): string;
+  getEndpointType(): 'local_loopback' | 'external_or_intranet' | 'none';
+  chatCompletion(req: ModelGatewayChatRequest): Promise<ModelGatewayChatResult>;
+}

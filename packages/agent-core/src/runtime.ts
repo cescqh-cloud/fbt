@@ -15,8 +15,15 @@ import {
   type AgentSessionMessage,
   type AgentSessionRecord,
   type AgentToolTraceItem,
+  type ModelGatewayChatMessage,
+  type ModelGatewayInterface,
 } from '@ai-reimbursement/shared';
 import { REIMBURSEMENT_SKILLS, selectRelevantSkills } from './skills.js';
+import {
+  buildContextWindowMessages,
+  ModelGateway,
+  truncateToolOutput,
+} from './model-gateway.js';
 
 export interface AgentLlmConfig {
   provider: 'disabled' | 'openai_compatible';
@@ -25,6 +32,10 @@ export interface AgentLlmConfig {
   model?: string;
   timeoutMs?: number;
   maxToolSteps?: number;
+  /** 单轮智能体总 deadline（毫秒），默认 min(timeoutMs*2, 90000) */
+  turnDeadlineMs?: number;
+  /** 单轮最大 Token 预算，默认 24000 */
+  maxTurnTokens?: number;
   fetchImpl?: typeof fetch;
 }
 
@@ -38,22 +49,6 @@ export interface AgentTurnResult {
   fallbackReason: string | null;
   detail: TaskDetailResponse;
   messages: AgentSessionMessage[];
-}
-
-interface OpenAiChatMessage {
-  role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string | null;
-  tool_call_id?: string;
-  tool_calls?: Array<{
-    id: string;
-    type: 'function';
-    function: { name: string; arguments: string };
-  }>;
-}
-
-function isLocalEndpoint(url?: string): boolean {
-  if (!url) return false;
-  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(url.trim());
 }
 
 function stripModelThinkingTags(text: string): string {
@@ -77,38 +72,48 @@ export class ReimbursementAgentRuntime {
   private readonly fetchFn: typeof fetch;
   private readonly timeoutMs: number;
   private readonly maxToolSteps: number;
+  private readonly turnDeadlineMs: number;
+  private readonly maxTurnTokens: number;
+  private readonly gateway: ModelGatewayInterface;
 
   constructor(
     private readonly repo: ReimbursementRepository,
     private readonly service: ReimbursementService,
     private readonly memory: AgentMemoryService,
     private readonly llmConfig: AgentLlmConfig,
-    registry?: AgentToolRegistry
+    registry?: AgentToolRegistry,
+    modelGateway?: ModelGatewayInterface
   ) {
     this.registry = registry ?? new AgentToolRegistry();
     this.fetchFn = llmConfig.fetchImpl ?? fetch;
     this.timeoutMs = llmConfig.timeoutMs ?? 60_000;
     this.maxToolSteps = llmConfig.maxToolSteps ?? 6;
+    this.turnDeadlineMs =
+      llmConfig.turnDeadlineMs ?? Math.min(this.timeoutMs * 2, 90_000);
+    this.maxTurnTokens = llmConfig.maxTurnTokens ?? 24_000;
+    this.gateway =
+      modelGateway ??
+      new ModelGateway(repo, {
+        provider: llmConfig.provider,
+        baseUrl: llmConfig.baseUrl,
+        apiKey: llmConfig.apiKey,
+        model: llmConfig.model,
+        timeoutMs: this.timeoutMs,
+        fetchImpl: this.fetchFn,
+      });
   }
 
   isLlmReady(): boolean {
-    if (this.llmConfig.provider !== 'openai_compatible') return false;
-    if (!this.llmConfig.baseUrl?.trim() || !this.llmConfig.model?.trim()) return false;
-    if (isLocalEndpoint(this.llmConfig.baseUrl)) return true;
-    return Boolean(this.llmConfig.apiKey?.trim());
+    return this.gateway.isReady();
   }
 
   getRuntimeInfo() {
     const ready = this.isLlmReady();
     return {
       llmReady: ready,
-      provider: this.llmConfig.provider,
-      model: ready ? this.llmConfig.model ?? null : null,
-      endpointType: ready
-        ? isLocalEndpoint(this.llmConfig.baseUrl)
-          ? 'local_loopback'
-          : 'external_or_intranet'
-        : 'none',
+      provider: this.gateway.getProviderName(),
+      model: ready ? this.gateway.getModelName() : null,
+      endpointType: this.gateway.getEndpointType(),
       registeredTools: this.registry.listToolNames(),
       skills: REIMBURSEMENT_SKILLS.map((s) => ({
         id: s.id,
@@ -254,7 +259,7 @@ export class ReimbursementAgentRuntime {
           selectedSkills.map((s) => s.guidance)
         );
         engine = 'llm';
-        model = this.llmConfig.model ?? null;
+        model = this.gateway.getModelName();
         reply = llmRes.reply;
         toolTraces = llmRes.toolTraces;
       } catch (err) {
@@ -339,7 +344,6 @@ export class ReimbursementAgentRuntime {
     latestUserMessage: string,
     skillGuidances: string[]
   ): Promise<{ reply: string; toolTraces: AgentToolTraceItem[] }> {
-    const endpoint = `${this.llmConfig.baseUrl!.replace(/\/$/, '')}/chat/completions`;
     const systemPrompt = [
       '你是企业集团「报账智能体（M2）」，运行在受控服务端沙箱中，仅能通过白名单工具查询信息、更新当前用户的本地草稿或生成确认预览。',
       '必须遵守以下不可违背的安全与财务合规红线：',
@@ -354,68 +358,47 @@ export class ReimbursementAgentRuntime {
       ...skillGuidances,
     ].join('\n');
 
-    const messages: OpenAiChatMessage[] = [
+    // M1.5.3：折叠早期历史消息的结构化约束摘要，防止仅截近 8 条导致早期出差单号/客户/条款约束丢失
+    const { summaryMessage, recentMessages } = buildContextWindowMessages(history, 8);
+    const messages: ModelGatewayChatMessage[] = [
       { role: 'system', content: systemPrompt },
-      ...history.slice(-8).map((m) => ({
-        role: m.role,
-        content: m.content,
-      })),
+      ...(summaryMessage ? [summaryMessage] : []),
+      ...recentMessages,
       { role: 'user', content: latestUserMessage },
     ];
 
-    const toolsSchema = this.registry.toOpenAiToolsSchema();
+    const toolsSchema = this.registry.toOpenAiToolsSchema() as unknown as Array<
+      Record<string, unknown>
+    >;
     const toolTraces: AgentToolTraceItem[] = [];
+    const deadlineAtMs = Date.now() + this.turnDeadlineMs;
+    let usedTokensInTurn = 0;
 
     for (let step = 0; step < this.maxToolSteps; step += 1) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-      let res: Response;
-      try {
-        res = await this.fetchFn(endpoint, {
-          method: 'POST',
-          signal: controller.signal,
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${this.llmConfig.apiKey?.trim() || 'local-ollama'}`,
-          },
-          body: JSON.stringify({
-            model: this.llmConfig.model,
-            temperature: 0.1,
-            messages,
-            tools: toolsSchema,
-            tool_choice: 'auto',
-          }),
-        });
-      } finally {
-        clearTimeout(timer);
+      const gwRes = await this.gateway.chatCompletion({
+        actor: ctx.actor,
+        taskId: ctx.taskId,
+        promptVersion: 'agent-runtime-v1.5.3',
+        messages,
+        tools: toolsSchema,
+        toolChoice: 'auto',
+        temperature: 0.1,
+        timeoutMs: this.timeoutMs,
+        deadlineAtMs,
+        maxTotalTokensInTurn: this.maxTurnTokens,
+        usedTokensInTurn,
+      });
+
+      usedTokensInTurn +=
+        (gwRes.usage.inputTokens ?? 0) + (gwRes.usage.outputTokens ?? 0);
+
+      if (!gwRes.ok) {
+        throw new Error(gwRes.fallbackReason || `模型网关返回 ${gwRes.status}`);
       }
 
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
-      }
-
-      const body = (await res.json()) as {
-        choices?: Array<{
-          message?: {
-            role?: 'assistant';
-            content?: string | null;
-            tool_calls?: Array<{
-              id: string;
-              type: 'function';
-              function: { name: string; arguments: string };
-            }>;
-          };
-        }>;
-      };
-
-      const msg = body.choices?.[0]?.message;
-      if (!msg) {
-        throw new Error('模型未返回有效 message');
-      }
-
-      const calls = msg.tool_calls ?? [];
+      const calls = gwRes.toolCalls ?? [];
       if (calls.length === 0) {
-        const finalText = stripModelThinkingTags(msg.content ?? '');
+        const finalText = stripModelThinkingTags(gwRes.content ?? '');
         return {
           reply: finalText || '已完成工具核查，请查看当前报销草稿状态。',
           toolTraces,
@@ -424,7 +407,7 @@ export class ReimbursementAgentRuntime {
 
       messages.push({
         role: 'assistant',
-        content: msg.content ?? null,
+        content: gwRes.content ?? null,
         tool_calls: calls,
       });
 
@@ -445,10 +428,11 @@ export class ReimbursementAgentRuntime {
         );
         toolTraces.push(trace);
 
+        // M1.5.3：裁剪超长工具输出，防止单步工具结果挤爆上下文预算
         messages.push({
           role: 'tool',
           tool_call_id: call.id,
-          content: JSON.stringify(output),
+          content: truncateToolOutput(output, 4000),
         });
       }
     }
