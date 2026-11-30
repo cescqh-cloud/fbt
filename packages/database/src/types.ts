@@ -1,0 +1,218 @@
+import type {
+  ActorContext,
+  AgentMemoryRecord,
+  AgentSessionRecord,
+  ApiCallLogRecord,
+  ApprovalStatus,
+  ClassificationFeedback,
+  ClassificationRule,
+  ConfirmationSummary,
+  EmployeeProfile,
+  Environment,
+  ExpenseCategory,
+  ExpenseItem,
+  FormSchema,
+  Invoice,
+  InvoiceFileRecord,
+  MemoryLayer,
+  ReimbursementDraft,
+  ReimbursementTaskRecord,
+  StepStatus,
+  TaskStatus,
+  TaskStepRecord,
+} from '@ai-reimbursement/shared';
+
+export interface ConfirmationTokenRecord {
+  token: string;
+  taskId: string;
+  tenantId: string;
+  employeeId: string;
+  environment: Environment;
+  revision: number;
+  nonce: string;
+  summaryHash: string;
+  summary: ConfirmationSummary;
+  expiresAt: string;
+  usedAt: string | null;
+  invalidatedAt: string | null;
+  createdAt: string;
+}
+
+export interface OrganizationRecord {
+  id: string;
+  tenantId: string;
+  environment: Environment;
+  organizationId: string;
+  organizationName: string;
+  legalEntityId: string;
+  legalEntityName: string;
+  taxNumber: string | null;
+  isMock: boolean;
+}
+
+export interface ReimbursementRepository {
+  migrate(): void;
+  seedMockDefaults(): void;
+  close(): void;
+  withTransaction<T>(fn: () => T): T;
+
+  // 员工与组织
+  listEmployees(environment: Environment, tenantId: string): EmployeeProfile[];
+  getEmployee(
+    environment: Environment,
+    tenantId: string,
+    employeeId: string
+  ): EmployeeProfile | null;
+  getEmployeeByDingTalkUserId(
+    environment: Environment,
+    tenantId: string,
+    dingtalkUserId: string
+  ): EmployeeProfile | null;
+  bindEmployeeDingTalkUserId(
+    environment: Environment,
+    tenantId: string,
+    employeeId: string,
+    dingtalkUserId: string
+  ): void;
+  upsertEmployees(environment: Environment, employees: EmployeeProfile[]): void;
+  listOrganizations(environment: Environment, tenantId: string): OrganizationRecord[];
+  upsertOrganizations(orgs: OrganizationRecord[]): void;
+
+  // 费用类别、表单与分类规则
+  listCategories(environment: Environment, legalEntityId?: string): ExpenseCategory[];
+  getCategory(environment: Environment, categoryId: string): ExpenseCategory | null;
+  upsertCategories(categories: ExpenseCategory[]): void;
+
+  listFormSchemas(environment: Environment, categoryId?: string): FormSchema[];
+  getFormSchema(environment: Environment, categoryId: string): FormSchema | null;
+  upsertFormSchemas(schemas: FormSchema[]): void;
+
+  listClassificationRules(environment: Environment): ClassificationRule[];
+  upsertClassificationRule(rule: ClassificationRule): void;
+  deleteClassificationRule(environment: Environment, ruleId: string): boolean;
+
+  // 任务与草稿
+  createTaskWithDraft(task: ReimbursementTaskRecord, draft: ReimbursementDraft): void;
+  getTask(taskId: string): ReimbursementTaskRecord | null;
+  listTasks(actor: ActorContext): ReimbursementTaskRecord[];
+  listUnfinishedTasks(environment: Environment): ReimbursementTaskRecord[];
+  deleteTask(taskId: string): boolean;
+  updateTaskStatus(
+    taskId: string,
+    status: TaskStatus,
+    options?: {
+      expectedRevision?: number;
+      bumpRevision?: boolean;
+      approvalStatus?: ApprovalStatus;
+      externalReimbursementId?: string | null;
+      externalApprovalInstanceId?: string | null;
+      lastErrorCode?: string | null;
+      lastErrorMessage?: string | null;
+    }
+  ): ReimbursementTaskRecord;
+
+  getDraftByTaskId(taskId: string): ReimbursementDraft | null;
+  saveDraftWithOptimisticLock(
+    draft: ReimbursementDraft,
+    expectedRevision: number
+  ): ReimbursementDraft;
+  updateExpenseItemExternalId(itemId: string, externalExpenseId: string): void;
+
+  // 附件与发票
+  insertInvoiceFile(file: InvoiceFileRecord): void;
+  listInvoiceFilesByTask(taskId: string): InvoiceFileRecord[];
+  getInvoiceFile(fileId: string): InvoiceFileRecord | null;
+  updateInvoiceFileStatus(
+    fileId: string,
+    status: InvoiceFileRecord['status'],
+    errorMessage: string | null,
+    derivedStorageKey?: string | null
+  ): void;
+  findFilesBySha256(
+    environment: Environment,
+    sha256: string,
+    excludeTaskId?: string
+  ): InvoiceFileRecord[];
+
+  upsertInvoiceRecord(invoice: Invoice): void;
+  getInvoiceRecord(invoiceId: string): Invoice | null;
+  listInvoicesByTask(taskId: string): Invoice[];
+  findInvoicesByBusinessKey(
+    environment: Environment,
+    invoiceNumber: string,
+    invoiceCode: string | null,
+    excludeTaskId?: string
+  ): Invoice[];
+
+  // 确认令牌
+  createConfirmationToken(record: ConfirmationTokenRecord): void;
+  getConfirmationToken(token: string): ConfirmationTokenRecord | null;
+  getConfirmationTokenByNonce(
+    environment: Environment,
+    nonce: string
+  ): ConfirmationTokenRecord | null;
+  markConfirmationTokenUsed(token: string, usedAt: string): boolean;
+  invalidateConfirmationTokensForTask(taskId: string, invalidatedAt: string): void;
+
+  // 执行步骤
+  createTaskStep(step: TaskStepRecord, environment: Environment): void;
+  getTaskStepByOperationKey(
+    environment: Environment,
+    operationKey: string
+  ): TaskStepRecord | null;
+  listTaskSteps(taskId: string): TaskStepRecord[];
+  updateTaskStep(
+    stepId: string,
+    patch: {
+      status: StepStatus;
+      attempts?: number;
+      externalObjectId?: string | null;
+      externalStatus?: string | null;
+      errorCode?: string | null;
+      errorMessage?: string | null;
+      reconciliationInfo?: Record<string, unknown> | null;
+    }
+  ): TaskStepRecord;
+
+  // 日志与分类反馈
+  insertApiCallLog(log: ApiCallLogRecord): void;
+  listApiCallLogs(options: {
+    environment: Environment;
+    taskId?: string;
+    limit?: number;
+  }): ApiCallLogRecord[];
+
+  insertClassificationFeedback(feedback: ClassificationFeedback): void;
+  listClassificationFeedback(
+    environment: Environment,
+    limit?: number
+  ): ClassificationFeedback[];
+
+  // M2：Agent 会话与四层业务记忆
+  getAgentSession(
+    tenantId: string,
+    environment: Environment,
+    employeeId: string,
+    taskId: string
+  ): AgentSessionRecord | null;
+  upsertAgentSession(session: AgentSessionRecord): void;
+
+  upsertAgentMemory(memory: AgentMemoryRecord): void;
+  listAgentMemories(filter: {
+    tenantId: string;
+    environment: Environment;
+    layer?: MemoryLayer;
+    ownerEmployeeId?: string;
+    departmentId?: string;
+    approvedOnly?: boolean;
+    limit?: number;
+  }): AgentMemoryRecord[];
+  getAgentMemory(id: string): AgentMemoryRecord | null;
+  approveAgentMemory(id: string, approved: boolean): AgentMemoryRecord | null;
+  deleteAgentMemory(id: string): boolean;
+  clearPersonalMemories(
+    tenantId: string,
+    environment: Environment,
+    ownerEmployeeId: string
+  ): number;
+}

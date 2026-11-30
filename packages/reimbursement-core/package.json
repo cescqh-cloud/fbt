@@ -1,0 +1,26 @@
+{
+  "name": "@ai-reimbursement/reimbursement-core",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@ai-reimbursement/agent-memory": "workspace:*",
+    "@ai-reimbursement/database": "workspace:*",
+    "@ai-reimbursement/expense-classifier": "workspace:*",
+    "@ai-reimbursement/fenbeitong-sdk": "workspace:*",
+    "@ai-reimbursement/invoice-engine": "workspace:*",
+    "@ai-reimbursement/shared": "workspace:*",
+    "@ai-reimbursement/storage": "workspace:*",
+    "@ai-reimbursement/task-queue": "workspace:*"
+  }
+}

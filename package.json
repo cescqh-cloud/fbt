@@ -1,0 +1,29 @@
+{
+  "name": "ai-reimbursement",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "集团 AI 智能报销助手（M0 + M1 本地 MVP）",
+  "engines": {
+    "node": ">=22.13.0",
+    "pnpm": ">=9.0.0"
+  },
+  "scripts": {
+    "db:migrate": "pnpm --filter @ai-reimbursement/database run migrate",
+    "dev": "concurrently -n api,web -c cyan,green \"pnpm --filter @ai-reimbursement/api-server run dev\" \"pnpm --filter @ai-reimbursement/web-console run dev\"",
+    "dev:api": "pnpm --filter @ai-reimbursement/api-server run dev",
+    "dev:web": "pnpm --filter @ai-reimbursement/web-console run dev",
+    "mailbox:bind": "tsx apps/api-server/src/mailbox-cli.ts",
+    "build": "pnpm -r --workspace-concurrency=1 run build",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "seed:samples": "tsx scripts/generate-samples.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "concurrently": "^9.1.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

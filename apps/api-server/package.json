@@ -1,0 +1,31 @@
+{
+  "name": "@ai-reimbursement/api-server",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@ai-reimbursement/agent-core": "workspace:*",
+    "@ai-reimbursement/agent-memory": "workspace:*",
+    "@ai-reimbursement/agent-tools": "workspace:*",
+    "@ai-reimbursement/database": "workspace:*",
+    "@ai-reimbursement/expense-classifier": "workspace:*",
+    "@ai-reimbursement/fenbeitong-sdk": "workspace:*",
+    "@ai-reimbursement/invoice-engine": "workspace:*",
+    "@ai-reimbursement/reimbursement-core": "workspace:*",
+    "@ai-reimbursement/shared": "workspace:*",
+    "@ai-reimbursement/storage": "workspace:*",
+    "@ai-reimbursement/task-queue": "workspace:*",
+    "@fastify/cors": "^10.0.2",
+    "@fastify/multipart": "^9.0.3",
+    "dotenv": "^16.4.7",
+    "fastify": "^5.2.1",
+    "imapflow": "2.12.2",
+    "pino": "^9.6.0",
+    "zod": "^3.24.2"
+  }
+}

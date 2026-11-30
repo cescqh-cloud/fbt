@@ -1,0 +1,447 @@
+export type Environment = 'mock' | 'sandbox' | 'production';
+
+/**
+ * 十进制定点字符串，例如 "344.00"；严禁以 JS 浮点数汇总金额。
+ */
+export type Money = string;
+
+export interface ActorContext {
+  tenantId: string;
+  employeeId: string;
+  organizationId: string;
+  legalEntityId: string;
+  environment: Environment;
+}
+
+export interface EmployeeProfile {
+  employeeId: string;
+  tenantId: string;
+  name: string;
+  departmentId: string;
+  departmentName: string;
+  organizationId: string;
+  legalEntityId: string;
+  legalEntityName: string;
+  allowedCategoryIds: string[];
+  isMock: boolean;
+}
+
+export type InvoiceSource = 'structured' | 'ocr' | 'vision' | 'manual' | 'mock';
+
+export interface FieldEvidence {
+  source: string;
+  confidence?: number;
+  rawValue?: string;
+}
+
+export interface PolicyCitation {
+  policyId: string;
+  policyVersion: string;
+  section: string;
+  title: string;
+  ruleExcerpt: string;
+  requiredAttachments?: string[];
+  legalBasis?: string;
+}
+
+export interface Invoice {
+  id: string;
+  taskId: string;
+  fileIds: string[];
+  invoiceType: string | null;
+  invoiceNumber: string | null;
+  invoiceCode: string | null;
+  invoiceDate: string | null; // YYYY-MM-DD
+  buyerName: string | null;
+  buyerTaxNumber: string | null;
+  sellerName: string | null;
+  sellerTaxNumber: string | null;
+  goodsName: string | null;
+  amount: Money | null;
+  taxAmount: Money | null;
+  totalAmount: Money | null;
+  currency: string;
+  source: InvoiceSource;
+  status: 'PENDING' | 'RECOGNIZED' | 'NEEDS_REVIEW' | 'FAILED';
+  issues: ValidationIssue[];
+  fieldEvidence: Record<string, FieldEvidence>;
+  duplicateCheck?: DuplicateCheckResult;
+  verificationStatus: 'UNVERIFIED' | 'VERIFIED' | 'FAILED';
+  policyCitations?: PolicyCitation[];
+  requiredAttachments?: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InvoiceFileRecord {
+  id: string;
+  taskId: string;
+  environment: Environment;
+  originalName: string;
+  mimeType: string;
+  detectedMimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  storageKey: string;
+  derivedStorageKey: string | null;
+  pageCount: number | null;
+  status: 'STORED' | 'PROCESSED' | 'UNSUPPORTED' | 'FAILED';
+  errorMessage: string | null;
+  isMockSample: boolean;
+  createdAt: string;
+}
+
+export interface DuplicateCheckResult {
+  scope: 'local_only' | 'fenbeitong_verified';
+  fileDuplicate: boolean;
+  businessDuplicate: boolean;
+  matchedTaskIds: string[];
+  matchedInvoiceIds: string[];
+  message: string;
+}
+
+export interface ExpenseItem {
+  id: string;
+  invoiceIds: string[];
+  categoryId: string | null;
+  purpose: string;
+  amount: Money | null;
+  currency: string;
+  fields: Record<string, unknown>;
+  externalExpenseId?: string | null;
+}
+
+export interface ReimbursementDraft {
+  id: string;
+  taskId: string;
+  revision: number;
+  actor: ActorContext;
+  purpose: string;
+  items: ExpenseItem[];
+  totalAmount: Money | null;
+  currency: string;
+  schemaVersion: string;
+  policyVersion: string;
+  updatedAt: string;
+}
+
+export type TaskStatus =
+  | 'RECEIVED'
+  | 'RECOGNIZING'
+  | 'CLASSIFYING'
+  | 'NEEDS_INPUT'
+  | 'DRAFT_READY'
+  | 'AWAITING_CONFIRMATION'
+  | 'QUEUED'
+  | 'EXECUTING'
+  | 'SUBMITTED'
+  | 'FAILED_RETRYABLE'
+  | 'FAILED_FINAL'
+  | 'RECONCILIATION_REQUIRED'
+  | 'CANCELLED';
+
+export type ApprovalStatus =
+  | 'NOT_SUBMITTED'
+  | 'PENDING_APPROVAL'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'RETURNED'
+  | 'UNKNOWN';
+
+export type StepStatus =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'SUCCEEDED'
+  | 'FAILED_DEFINITE'
+  | 'UNKNOWN_RESULT'
+  | 'RECONCILED'
+  | 'SKIPPED';
+
+export interface TaskStepRecord {
+  id: string;
+  taskId: string;
+  stepType:
+    | 'UPLOAD_ATTACHMENT'
+    | 'CREATE_EXPENSE'
+    | 'CREATE_REIMBURSEMENT'
+    | 'SUBMIT_REIMBURSEMENT';
+  operationKey: string;
+  status: StepStatus;
+  attempts: number;
+  externalObjectId: string | null;
+  externalStatus: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  reconciliationInfo: Record<string, unknown> | null;
+  payloadSummary: Record<string, unknown> | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ValidationIssue {
+  code: string;
+  severity: 'error' | 'warning';
+  field?: string;
+  itemId?: string;
+  invoiceId?: string;
+  policyId?: string;
+  policyBasis?: string;
+  message: string;
+}
+
+export interface ValidationResult {
+  valid: boolean;
+  canConfirm: boolean;
+  needsReview: boolean;
+  issues: ValidationIssue[];
+  policyCitations?: PolicyCitation[];
+  requiredAttachments?: string[];
+}
+
+export interface ConfirmationSummary {
+  taskId: string;
+  revision: number;
+  environment: Environment;
+  isMock: boolean;
+  actor: ActorContext;
+  employeeName: string;
+  legalEntityName: string;
+  purpose: string;
+  totalAmount: Money;
+  currency: string;
+  schemaVersion: string;
+  policyVersion: string;
+  items: Array<{
+    itemId: string;
+    categoryId: string;
+    categoryName: string;
+    purpose: string;
+    amount: Money;
+    invoiceCount: number;
+    invoiceNumbersMasked: string[];
+    fields: Record<string, unknown>;
+  }>;
+  dataSources: string[];
+  summaryHash: string;
+}
+
+export interface ConfirmationPreview {
+  token: string;
+  nonce: string;
+  expiresAt: string;
+  summary: ConfirmationSummary;
+}
+
+export interface ExpenseCategory {
+  id: string;
+  environment: Environment;
+  code: string;
+  name: string;
+  description: string;
+  legalEntityIds: string[];
+  version: string;
+  isMock: boolean;
+  syncedAt: string;
+}
+
+export interface FormFieldSchema {
+  key: string;
+  label: string;
+  type: 'text' | 'number' | 'select' | 'date' | 'boolean';
+  required: boolean;
+  placeholder?: string;
+  options?: Array<{ label: string; value: string }>;
+  description?: string;
+}
+
+export interface FormSchema {
+  id: string;
+  environment: Environment;
+  categoryId: string;
+  legalEntityIds: string[];
+  version: string;
+  fields: FormFieldSchema[];
+  isMock: boolean;
+  syncedAt: string;
+}
+
+export interface ClassificationRecommendation {
+  itemId: string;
+  recommendedCategoryId: string | null;
+  alternatives: string[];
+  reason: string;
+  missingFields: string[];
+  question: string | null;
+  needsReview: boolean;
+  source: 'rule' | 'llm' | 'hybrid';
+  ruleVersion: string;
+  citations?: PolicyCitation[];
+  requiredAttachments?: string[];
+}
+
+export interface AiRiskAlert {
+  severity: 'info' | 'warning';
+  title: string;
+  detail: string;
+  policyId?: string;
+}
+
+export interface AiAnalysisReport {
+  engine: 'llm' | 'rule_fallback';
+  model: string | null;
+  summary: string;
+  suggestedDraftPurpose: string | null;
+  riskAlerts: AiRiskAlert[];
+  followUpQuestions: string[];
+  citations?: PolicyCitation[];
+  requiredAttachments?: string[];
+  fallbackReason?: string | null;
+  analyzedAt: string;
+}
+
+export type MemoryLayer = 'L1_TASK' | 'L2_PERSONAL' | 'L3_DEPT_CASE' | 'L4_POLICY';
+
+export interface AgentMemoryRecord {
+  id: string;
+  tenantId: string;
+  environment: Environment;
+  layer: MemoryLayer;
+  ownerEmployeeId: string | null;
+  departmentId: string | null;
+  policyVersion: string | null;
+  title: string;
+  summary: string;
+  tags: string[];
+  content: Record<string, unknown>;
+  approved: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AgentToolTraceItem {
+  toolName: string;
+  argsSummary: Record<string, unknown>;
+  success: boolean;
+  durationMs: number;
+  resultSummary: Record<string, unknown>;
+}
+
+export interface AgentSessionMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  engine?: 'llm' | 'rule_fallback';
+  model?: string | null;
+  activeSkills?: string[];
+  toolTraces?: AgentToolTraceItem[];
+  extractedFields?: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface AgentSessionRecord {
+  id: string;
+  tenantId: string;
+  environment: Environment;
+  employeeId: string;
+  taskId: string;
+  messages: AgentSessionMessage[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ClassificationRule {
+  id: string;
+  environment: Environment;
+  categoryId: string;
+  keywords: string[];
+  goodsPatterns: string[];
+  priority: number;
+  requiresPurposeDisambiguation: boolean;
+  disambiguationQuestion: string | null;
+  enabled: boolean;
+  version: string;
+  updatedAt: string;
+}
+
+export interface ClassificationFeedback {
+  id: string;
+  taskId: string;
+  itemId: string;
+  environment: Environment;
+  employeeId: string;
+  recommendedCategoryId: string | null;
+  selectedCategoryId: string;
+  reason: string;
+  policyVersion: string;
+  createdAt: string;
+}
+
+export type CapabilityStatus = 'VERIFIED' | 'UNVERIFIED' | 'UNSUPPORTED' | 'MOCK_ONLY';
+
+export interface CapabilityItem {
+  operation: string;
+  supported: boolean;
+  verified: boolean;
+  status: CapabilityStatus;
+  hasWriteSideEffect: boolean;
+  description: string;
+  docReference?: string;
+}
+
+export interface CapabilityReport {
+  environment: Environment;
+  isMock: boolean;
+  productionWritesEnabled: boolean;
+  configured: boolean;
+  createExpenseTriggersApproval: boolean | 'UNKNOWN';
+  requiresSeparateReimbursement: boolean | 'UNKNOWN';
+  supportsIdempotencyKey: boolean | 'UNKNOWN';
+  capabilities: Record<string, CapabilityItem>;
+  warnings: string[];
+}
+
+export interface ApiCallLogRecord {
+  id: string;
+  traceId: string;
+  taskId: string | null;
+  environment: Environment;
+  operation: string;
+  method: string;
+  target: string;
+  durationMs: number;
+  success: boolean;
+  errorCode: string | null;
+  errorMessage: string | null;
+  requestSummary: Record<string, unknown>;
+  responseSummary: Record<string, unknown>;
+  isMock: boolean;
+  createdAt: string;
+}
+
+export interface ReimbursementTaskRecord {
+  id: string;
+  tenantId: string;
+  employeeId: string;
+  organizationId: string;
+  legalEntityId: string;
+  environment: Environment;
+  status: TaskStatus;
+  approvalStatus: ApprovalStatus;
+  revision: number;
+  externalReimbursementId: string | null;
+  externalApprovalInstanceId: string | null;
+  lastErrorCode: string | null;
+  lastErrorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+  /** 面向业务员工的清晰中文名称，例如 "交通费 · ¥18.73（11-25）" */
+  displayTitle?: string;
+  /** 面向业务员工的中文状态名，例如 "待确认"、"已推分贝通" */
+  statusLabel?: string;
+  /** 主费用类别名称 */
+  categoryName?: string | null;
+  /** 草稿总金额 */
+  totalAmount?: Money | null;
+  /** 发票数量 */
+  invoiceCount?: number;
+}

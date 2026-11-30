@@ -1,0 +1,57 @@
+%PDF-1.4
+%INVOICE_FIELD:发票类型:电子发票（普通发票）
+%INVOICE_FIELD:发票号码:2611000099006550
+%INVOICE_FIELD:开票日期:2026-11-21
+%INVOICE_FIELD:购买方名称:星辰科技集团有限公司（MOCK）
+%INVOICE_FIELD:购买方税号:91110108MA00MOCK01
+%INVOICE_FIELD:销售方名称:畅行科技出行服务有限公司（MOCK）
+%INVOICE_FIELD:销售方税号:91110105MA00SELL02
+%INVOICE_FIELD:项目名称:*运输服务*客运服务费
+%INVOICE_FIELD:不含税金额:63.59
+%INVOICE_FIELD:税额:1.91
+%INVOICE_FIELD:价税合计:65.50
+%INVOICE_FIELD:币种:CNY
+%MOCK_SAMPLE_ID:SAMPLE_CITY_TAXI
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 249 >>
+stream
+BT
+/F1 12 Tf
+50 750 Td
+(MOCK INVOICE SAMPLE - SAMPLE_CITY_TAXI) Tj
+0 -22 Td
+(InvoiceNo: 2611000099006550) Tj
+0 -22 Td
+(Date: 2026-11-21) Tj
+0 -22 Td
+(Amount: 63.59  Tax: 1.91  Total: 65.50 CNY) Tj
+0 -22 Td
+(Notice: FOR LOCAL MOCK TESTING ONLY) Tj
+ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000010 00000 n 
+0000000060 00000 n 
+0000000117 00000 n 
+0000000240 00000 n 
+0000000500 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+570
+%%EOF
