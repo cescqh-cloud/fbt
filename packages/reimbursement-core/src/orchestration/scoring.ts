@@ -148,11 +148,13 @@ export function scoreExpenseItemCandidates(
 
     // 维度 1：发票关键词/品目匹配（0–25）
     let invoiceKeywordScore = 0;
+    let matchedExactGoodsPattern = false;
     const matchedGoods: string[] = [];
     for (const rule of catRules) {
       for (const pattern of rule.goodsPatterns) {
         const p = normalizeText(pattern);
         if (p && invoiceText.includes(p)) {
+          matchedExactGoodsPattern = true;
           matchedGoods.push(pattern);
         }
       }
@@ -169,7 +171,9 @@ export function scoreExpenseItemCandidates(
     }
     const uniqueGoods = [...new Set(matchedGoods)];
     if (uniqueGoods.length > 0) {
-      invoiceKeywordScore = Math.min(25, 15 + uniqueGoods.length * 5);
+      invoiceKeywordScore = matchedExactGoodsPattern
+        ? Math.min(25, 20 + uniqueGoods.length * 3)
+        : Math.min(25, 15 + uniqueGoods.length * 5);
       evidence.push(`发票品目/销方命中关键词：${uniqueGoods.slice(0, 4).join('、')}`);
     } else {
       rejectedReasons.push('发票票面品目未直接命中该类别关键词');
@@ -286,7 +290,7 @@ export function scoreExpenseItemCandidates(
       const hasConflictWarn = matchedL2.some(
         (m) => (m.content as Record<string, unknown>).conflictWarning === true
       );
-      historyCaseScore += hasConflictWarn ? 2 : 8;
+      historyCaseScore += hasConflictWarn ? 2 : 12;
       evidence.push(
         hasConflictWarn
           ? `命中本人 L2 偏好「${matchedL2[0]!.title}」（存在历史矛盾，已降权）`
