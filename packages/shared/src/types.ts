@@ -886,3 +886,105 @@ export interface ModelGatewayInterface {
   getEndpointType(): 'local_loopback' | 'external_or_intranet' | 'none';
   chatCompletion(req: ModelGatewayChatRequest): Promise<ModelGatewayChatResult>;
 }
+
+// ===== M1.5.4：持久化异步任务队列、全局资源信号量与稳定性治理契约 =====
+
+export type AsyncJobType =
+  | 'OCR'
+  | 'AI'
+  | 'MAILBOX'
+  | 'FBT_READ'
+  | 'FBT_WRITE';
+
+export type AsyncJobState =
+  | 'pending'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'retry_wait'
+  | 'reconcile_required'
+  | 'cancelled';
+
+export interface AsyncJobRecord {
+  id: string;
+  tenantId: string;
+  environment: Environment;
+  actorId: string;
+  taskId: string | null;
+  type: AsyncJobType;
+  dedupeKey: string | null;
+  payloadRef: Record<string, unknown> | null;
+  state: AsyncJobState;
+  attempt: number;
+  maxAttempts: number;
+  nextRunAt: string;
+  leaseOwner: string | null;
+  leaseUntil: string | null;
+  traceId: string;
+  lastError: string | null;
+  result: Record<string, unknown> | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface QueueConcurrencyConfig {
+  OCR: number;
+  AI: number;
+  MAILBOX: number;
+  FBT_READ: number;
+  FBT_WRITE: number;
+  /** 单员工同时处于 pending/running 的最大作业数 */
+  maxJobsPerEmployee: number;
+  /** 队列总待处理/运行上限 */
+  maxQueueLength: number;
+  /** 默认单次租约时长（毫秒） */
+  defaultLeaseMs: number;
+}
+
+export interface AsyncJobStore {
+  enqueueAsyncJob(job: AsyncJobRecord): { job: AsyncJobRecord; deduplicated: boolean };
+  claimNextAsyncJob(options: {
+    environment: Environment;
+    types?: AsyncJobType[];
+    workerId: string;
+    leaseMs: number;
+    nowIso?: string;
+  }): AsyncJobRecord | null;
+  completeAsyncJob(
+    id: string,
+    result?: Record<string, unknown> | null
+  ): AsyncJobRecord | null;
+  failOrRetryAsyncJob(
+    id: string,
+    patch: {
+      state: 'retry_wait' | 'failed' | 'reconcile_required';
+      nextRunAt?: string;
+      lastError: string;
+    }
+  ): AsyncJobRecord | null;
+  cancelAsyncJob(id: string, reason?: string): AsyncJobRecord | null;
+  recoverExpiredAsyncJobLeases(
+    environment: Environment,
+    nowIso?: string
+  ): {
+    recoveredToRetry: AsyncJobRecord[];
+    markedReconcileRequired: AsyncJobRecord[];
+    markedFailed: AsyncJobRecord[];
+  };
+  getAsyncJob(id: string): AsyncJobRecord | null;
+  listAsyncJobs(filter: {
+    tenantId?: string;
+    environment: Environment;
+    actorId?: string;
+    taskId?: string;
+    type?: AsyncJobType;
+    state?: AsyncJobState;
+    limit?: number;
+  }): AsyncJobRecord[];
+  countActiveJobsByActor(
+    tenantId: string,
+    environment: Environment,
+    actorId: string
+  ): number;
+  countActiveJobsTotal(environment: Environment): number;
+}

@@ -5,6 +5,10 @@ import type {
   AnalysisRunRecord,
   ApiCallLogRecord,
   ApprovalStatus,
+  AsyncJobRecord,
+  AsyncJobState,
+  AsyncJobStore,
+  AsyncJobType,
   AuditEventRecord,
   ClassificationFeedback,
   ClassificationRule,
@@ -56,7 +60,7 @@ export interface OrganizationRecord {
   isMock: boolean;
 }
 
-export interface ReimbursementRepository {
+export interface ReimbursementRepository extends AsyncJobStore {
   migrate(): void;
   seedMockDefaults(): void;
   close(): void;

@@ -452,3 +452,43 @@ CREATE INDEX IF NOT EXISTS idx_model_usage_emp_day
 CREATE INDEX IF NOT EXISTS idx_model_usage_env_time
   ON model_usage(tenant_id, environment, created_at DESC);
 `;
+
+export const ASYNC_JOBS_MIGRATION_ID = '006_m154_async_jobs';
+
+export const ASYNC_JOBS_SQL = `
+-- M1.5.4：持久化异步任务表（原子领取、租约回收、幂等去重、崩溃恢复）
+CREATE TABLE IF NOT EXISTS async_jobs (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  environment TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  task_id TEXT,
+  type TEXT NOT NULL,
+  dedupe_key TEXT,
+  payload_ref_json TEXT,
+  state TEXT NOT NULL DEFAULT 'pending',
+  attempt INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  next_run_at TEXT NOT NULL,
+  lease_owner TEXT,
+  lease_until TEXT,
+  trace_id TEXT NOT NULL,
+  last_error TEXT,
+  result_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_async_jobs_claim
+  ON async_jobs(environment, state, next_run_at, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_async_jobs_actor_state
+  ON async_jobs(tenant_id, environment, actor_id, state);
+
+CREATE INDEX IF NOT EXISTS idx_async_jobs_task
+  ON async_jobs(task_id, created_at DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_async_jobs_active_dedupe
+  ON async_jobs(tenant_id, environment, dedupe_key)
+  WHERE dedupe_key IS NOT NULL AND state IN ('pending', 'running', 'retry_wait', 'reconcile_required');
+`;

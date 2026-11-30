@@ -14,6 +14,9 @@ import {
   type AnalysisSuggestedPatch,
   type ApiCallLogRecord,
   type ApprovalStatus,
+  type AsyncJobRecord,
+  type AsyncJobState,
+  type AsyncJobType,
   type AuditEventRecord,
   type AuditResult,
   type ClassificationFeedback,
@@ -46,6 +49,8 @@ import {
   type TaskStepRecord,
 } from '@ai-reimbursement/shared';
 import {
+  ASYNC_JOBS_MIGRATION_ID,
+  ASYNC_JOBS_SQL,
   INITIAL_SQLITE_MIGRATION_ID,
   INITIAL_SQLITE_SQL,
   LEARNING_GOVERNANCE_MIGRATION_ID,
@@ -93,8 +98,10 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
     this.db = new DatabaseSync(dbPath);
     this.invoicePool = new InvoicePoolRepository(this.db);
     this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     if (dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA synchronous = NORMAL;');
     }
   }
 
@@ -108,6 +115,7 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
     this.db.exec(SECURITY_RBAC_AUDIT_SQL);
     this.db.exec(ORCHESTRATION_RUNS_SQL);
     this.db.exec(LEARNING_GOVERNANCE_SQL);
+    this.db.exec(ASYNC_JOBS_SQL);
 
     const ensureColumn = (table: string, col: string, defSql: string) => {
       const cols = this.db
@@ -165,6 +173,7 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
     recordMigration.run(SECURITY_RBAC_AUDIT_MIGRATION_ID, appliedAt);
     recordMigration.run(ORCHESTRATION_RUNS_MIGRATION_ID, appliedAt);
     recordMigration.run(LEARNING_GOVERNANCE_MIGRATION_ID, appliedAt);
+    recordMigration.run(ASYNC_JOBS_MIGRATION_ID, appliedAt);
   }
 
   seedMockDefaults(): void {
@@ -2531,6 +2540,333 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
       invalidatedAt: r.invalidated_at ? String(r.invalidated_at) : null,
       createdAt: String(r.created_at),
     };
+  }
+
+  // ===== M1.5.4：持久化异步任务队列仓储（原子领取、租约回收、去重） =====
+
+  private mapAsyncJob(r: Record<string, unknown>): AsyncJobRecord {
+    return {
+      id: String(r.id),
+      tenantId: String(r.tenant_id),
+      environment: r.environment as Environment,
+      actorId: String(r.actor_id),
+      taskId: r.task_id ? String(r.task_id) : null,
+      type: r.type as AsyncJobType,
+      dedupeKey: r.dedupe_key ? String(r.dedupe_key) : null,
+      payloadRef: r.payload_ref_json
+        ? (JSON.parse(String(r.payload_ref_json)) as Record<string, unknown>)
+        : null,
+      state: r.state as AsyncJobState,
+      attempt: Number(r.attempt ?? 0),
+      maxAttempts: Number(r.max_attempts ?? 3),
+      nextRunAt: String(r.next_run_at),
+      leaseOwner: r.lease_owner ? String(r.lease_owner) : null,
+      leaseUntil: r.lease_until ? String(r.lease_until) : null,
+      traceId: String(r.trace_id),
+      lastError: r.last_error ? String(r.last_error) : null,
+      result: r.result_json
+        ? (JSON.parse(String(r.result_json)) as Record<string, unknown>)
+        : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  enqueueAsyncJob(job: AsyncJobRecord): { job: AsyncJobRecord; deduplicated: boolean } {
+    return this.withTransaction(() => {
+      if (job.dedupeKey) {
+        const existing = this.db
+          .prepare(
+            `SELECT * FROM async_jobs
+             WHERE tenant_id = ? AND environment = ? AND dedupe_key = ?
+               AND state IN ('pending', 'running', 'retry_wait', 'reconcile_required')
+             LIMIT 1`
+          )
+          .get(job.tenantId, job.environment, job.dedupeKey) as
+          | Record<string, unknown>
+          | undefined;
+        if (existing) {
+          return { job: this.mapAsyncJob(existing), deduplicated: true };
+        }
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO async_jobs (
+            id, tenant_id, environment, actor_id, task_id, type, dedupe_key,
+            payload_ref_json, state, attempt, max_attempts, next_run_at,
+            lease_owner, lease_until, trace_id, last_error, result_json,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          job.id,
+          job.tenantId,
+          job.environment,
+          job.actorId,
+          job.taskId,
+          job.type,
+          job.dedupeKey,
+          job.payloadRef ? JSON.stringify(job.payloadRef) : null,
+          job.state,
+          job.attempt,
+          job.maxAttempts,
+          job.nextRunAt,
+          job.leaseOwner,
+          job.leaseUntil,
+          job.traceId,
+          job.lastError,
+          job.result ? JSON.stringify(job.result) : null,
+          job.createdAt,
+          job.updatedAt
+        );
+      return { job, deduplicated: false };
+    });
+  }
+
+  claimNextAsyncJob(options: {
+    environment: Environment;
+    types?: AsyncJobType[];
+    workerId: string;
+    leaseMs: number;
+    nowIso?: string;
+  }): AsyncJobRecord | null {
+    const now = options.nowIso ?? nowIso();
+    const leaseUntil = new Date(Date.parse(now) + Math.max(1000, options.leaseMs)).toISOString();
+
+    return this.withTransaction(() => {
+      const params: Array<string> = [options.environment, now];
+      let typeClause = '';
+      if (options.types && options.types.length > 0) {
+        typeClause = `AND type IN (${options.types.map(() => '?').join(', ')})`;
+        params.push(...options.types);
+      }
+
+      const candidate = this.db
+        .prepare(
+          `SELECT * FROM async_jobs
+           WHERE environment = ?
+             AND state IN ('pending', 'retry_wait')
+             AND next_run_at <= ?
+             ${typeClause}
+           ORDER BY next_run_at ASC, created_at ASC
+           LIMIT 1`
+        )
+        .get(...params) as Record<string, unknown> | undefined;
+
+      if (!candidate) return null;
+
+      const updated = this.db
+        .prepare(
+          `UPDATE async_jobs
+           SET state = 'running',
+               attempt = attempt + 1,
+               lease_owner = ?,
+               lease_until = ?,
+               updated_at = ?
+           WHERE id = ? AND state IN ('pending', 'retry_wait')`
+        )
+        .run(options.workerId, leaseUntil, now, String(candidate.id));
+
+      if (Number(updated.changes ?? 0) === 0) {
+        return null;
+      }
+
+      return this.getAsyncJob(String(candidate.id));
+    });
+  }
+
+  completeAsyncJob(
+    id: string,
+    result?: Record<string, unknown> | null
+  ): AsyncJobRecord | null {
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE async_jobs
+         SET state = 'succeeded',
+             lease_owner = NULL,
+             lease_until = NULL,
+             result_json = ?,
+             last_error = NULL,
+             updated_at = ?
+         WHERE id = ?`
+      )
+      .run(result ? JSON.stringify(result) : null, now, id);
+    return this.getAsyncJob(id);
+  }
+
+  failOrRetryAsyncJob(
+    id: string,
+    patch: {
+      state: 'retry_wait' | 'failed' | 'reconcile_required';
+      nextRunAt?: string;
+      lastError: string;
+    }
+  ): AsyncJobRecord | null {
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE async_jobs
+         SET state = ?,
+             next_run_at = COALESCE(?, next_run_at),
+             lease_owner = NULL,
+             lease_until = NULL,
+             last_error = ?,
+             updated_at = ?
+         WHERE id = ?`
+      )
+      .run(patch.state, patch.nextRunAt ?? null, patch.lastError.slice(0, 500), now, id);
+    return this.getAsyncJob(id);
+  }
+
+  cancelAsyncJob(id: string, reason = '用户取消'): AsyncJobRecord | null {
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE async_jobs
+         SET state = 'cancelled',
+             lease_owner = NULL,
+             lease_until = NULL,
+             last_error = ?,
+             updated_at = ?
+         WHERE id = ? AND state IN ('pending', 'retry_wait')`
+      )
+      .run(reason.slice(0, 300), now, id);
+    return this.getAsyncJob(id);
+  }
+
+  recoverExpiredAsyncJobLeases(
+    environment: Environment,
+    nowIsoStr?: string
+  ): {
+    recoveredToRetry: AsyncJobRecord[];
+    markedReconcileRequired: AsyncJobRecord[];
+    markedFailed: AsyncJobRecord[];
+  } {
+    const now = nowIsoStr ?? nowIso();
+    const recoveredToRetry: AsyncJobRecord[] = [];
+    const markedReconcileRequired: AsyncJobRecord[] = [];
+    const markedFailed: AsyncJobRecord[] = [];
+
+    this.withTransaction(() => {
+      const expired = this.db
+        .prepare(
+          `SELECT * FROM async_jobs
+           WHERE environment = ?
+             AND state = 'running'
+             AND lease_until IS NOT NULL
+             AND lease_until <= ?`
+        )
+        .all(environment, now) as Array<Record<string, unknown>>;
+
+      for (const row of expired) {
+        const job = this.mapAsyncJob(row);
+        // 安全铁律：涉及外部财务写入（FBT_WRITE）且进程中断/租约过期时，严禁盲重试，必须先核对！
+        if (job.type === 'FBT_WRITE') {
+          const updated = this.failOrRetryAsyncJob(job.id, {
+            state: 'reconcile_required',
+            lastError: '外部写入任务租约已过期，状态未知，已转人工/自动核对（禁止盲重试）',
+          });
+          if (updated) markedReconcileRequired.push(updated);
+          continue;
+        }
+
+        if (job.attempt >= job.maxAttempts) {
+          const updated = this.failOrRetryAsyncJob(job.id, {
+            state: 'failed',
+            lastError: `任务租约过期且已达最大重试次数（${job.maxAttempts}）`,
+          });
+          if (updated) markedFailed.push(updated);
+        } else {
+          const updated = this.failOrRetryAsyncJob(job.id, {
+            state: 'retry_wait',
+            nextRunAt: now,
+            lastError: '进程重启或租约过期，已安全回收并重新排队',
+          });
+          if (updated) recoveredToRetry.push(updated);
+        }
+      }
+    });
+
+    return { recoveredToRetry, markedReconcileRequired, markedFailed };
+  }
+
+  getAsyncJob(id: string): AsyncJobRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM async_jobs WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapAsyncJob(row) : null;
+  }
+
+  listAsyncJobs(filter: {
+    tenantId?: string;
+    environment: Environment;
+    actorId?: string;
+    taskId?: string;
+    type?: AsyncJobType;
+    state?: AsyncJobState;
+    limit?: number;
+  }): AsyncJobRecord[] {
+    const clauses: string[] = ['environment = ?'];
+    const params: Array<string | number> = [filter.environment];
+    if (filter.tenantId) {
+      clauses.push('tenant_id = ?');
+      params.push(filter.tenantId);
+    }
+    if (filter.actorId) {
+      clauses.push('actor_id = ?');
+      params.push(filter.actorId);
+    }
+    if (filter.taskId) {
+      clauses.push('task_id = ?');
+      params.push(filter.taskId);
+    }
+    if (filter.type) {
+      clauses.push('type = ?');
+      params.push(filter.type);
+    }
+    if (filter.state) {
+      clauses.push('state = ?');
+      params.push(filter.state);
+    }
+    const limit = Math.max(1, Math.min(500, filter.limit ?? 100));
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM async_jobs
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY created_at DESC
+         LIMIT ?`
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapAsyncJob(r));
+  }
+
+  countActiveJobsByActor(
+    tenantId: string,
+    environment: Environment,
+    actorId: string
+  ): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM async_jobs
+         WHERE tenant_id = ? AND environment = ? AND actor_id = ?
+           AND state IN ('pending', 'running', 'retry_wait')`
+      )
+      .get(tenantId, environment, actorId) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  countActiveJobsTotal(environment: Environment): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM async_jobs
+         WHERE environment = ? AND state IN ('pending', 'running', 'retry_wait')`
+      )
+      .get(environment) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
   }
 
   private mapTaskStep(r: Record<string, unknown>): TaskStepRecord {
