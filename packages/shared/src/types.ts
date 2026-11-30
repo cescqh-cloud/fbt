@@ -848,7 +848,7 @@ export interface ModelGatewayChatRequest {
   toolChoice?: 'auto' | 'none';
   responseFormat?: { type: 'json_object' };
   temperature?: number;
-  reasoningEffort?: 'low' | 'medium' | 'high';
+  reasoningEffort?: 'minimal' | 'low' | 'medium' | 'high';
   timeoutMs?: number;
   deadlineAtMs?: number;
   maxTotalTokensInTurn?: number;

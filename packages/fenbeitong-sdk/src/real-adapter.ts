@@ -1112,7 +1112,9 @@ export class RealFenbeitongAdapter implements FenbeitongAdapter {
     const learned = this.learnedSettingIdByArchiveKey.get(archiveKey);
     if (learned) return learned;
 
-    const known = KNOWN_COST_ATTRIBUTION_SETTING_IDS[archiveKey];
+    // 懒读取环境变量，避免 dotenv.config() 晚于模块顶层 import 导致映射为空
+    const configuredMap = loadConfiguredCostAttributionSettingIds();
+    const known = configuredMap[archiveKey];
     if (known) {
       this.learnedSettingIdByArchiveKey.set(archiveKey, known);
       return known;
@@ -2099,9 +2101,6 @@ function loadConfiguredCostAttributionSettingIds(): Record<string, string> {
     return {};
   }
 }
-
-const KNOWN_COST_ATTRIBUTION_SETTING_IDS: Record<string, string> =
-  loadConfiguredCostAttributionSettingIds();
 
 /**
  * 按费用类别所属板块筛选对应的分贝通自定义档案（用于前端在推单前直接呈现必填归属下拉项）。

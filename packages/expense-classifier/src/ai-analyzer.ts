@@ -128,7 +128,7 @@ export class AiReimbursementAnalyzer {
     private readonly modelGateway?: ModelGatewayInterface
   ) {
     this.fetchFn = config.fetchImpl ?? fetch;
-    this.timeoutMs = config.timeoutMs ?? 25_000;
+    this.timeoutMs = config.timeoutMs ?? 12_000;
   }
 
   isLlmReady(): boolean {
@@ -304,7 +304,7 @@ export class AiReimbursementAnalyzer {
         taskId: input.taskId ?? null,
         promptVersion: input.promptVersion ?? 'ai-analyzer-v1.5.3',
         temperature: 0.1,
-        reasoningEffort: 'low',
+        reasoningEffort: 'minimal',
         responseFormat: { type: 'json_object' },
         timeoutMs: this.timeoutMs,
         messages: [
@@ -335,7 +335,7 @@ export class AiReimbursementAnalyzer {
           body: JSON.stringify({
             model: this.config.model,
             temperature: 0.1,
-            reasoning_effort: 'low',
+            reasoning_effort: 'minimal',
             response_format: { type: 'json_object' },
             messages: [
               { role: 'system', content: systemPrompt },

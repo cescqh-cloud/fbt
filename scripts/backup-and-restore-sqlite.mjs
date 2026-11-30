@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * FBT V1.5 SQLite 一致性热备与恢复演练脚本（M1.5.4）：
  * - 使用 SQLite `VACUUM INTO` 生成 WAL 安全的一致性备份副本（不锁定或破坏在线生产库）；

@@ -33,6 +33,8 @@ export interface ClassifyItemInput {
   categories: ExpenseCategory[];
   formSchemas: FormSchema[];
   rules: ClassificationRule[];
+  /** 仅运行本地确定性规则与语义打分，严禁内部触发外部 LLM 调用 */
+  ruleOnly?: boolean;
 }
 
 const llmOutputSchema = z.object({
@@ -577,6 +579,7 @@ export class ExpenseClassifier {
         : allowedCategories.slice(0, 20);
 
     if (
+      !input.ruleOnly &&
       !semanticClearlyResolved &&
       this.llmConfig.provider === 'openai_compatible' &&
       this.llmConfig.baseUrl &&

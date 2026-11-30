@@ -3206,40 +3206,88 @@ export class ReimbursementService {
         if (similarMemories.approvedDeptCases.length > 0) sources.add('memory_l3');
         if (similarMemories.personalPreferences.length > 0) sources.add('memory_l2');
 
-        // 规则优先路由：全部明细均为高确定性 AUTO_DRAFT（>=90 且分差足够且无关键冲突）且无新自然语言说明 -> 直接跳过 LLM（0 Token）
+        // 规则优先路由：
+        // 1. 全部明细均为高确定性 AUTO_DRAFT（>=90 且分差足够且无关键冲突）且无新自然语言说明 -> 直接跳过 LLM（0 Token）；
+        // 2. 上传初次整理（无 userNote 且非强制重算）时，若每条明细均无关键冲突（绝非模糊餐饮）且本地确定性规则分类器
+        //    已明确命中唯一合法类别（无追问歧义），同样直接 0 Token 秒出，避免常规交通/住宿/机票票据等待外部大模型！
+        const deterministicRuleRecs =
+          !userNote && !options?.forceRecompute
+            ? await Promise.all(
+                baseDraft.items.map((item) => {
+                  const linked = invoices.filter((inv) => item.invoiceIds.includes(inv.id));
+                  return this.classifier.classifyItem({
+                    item,
+                    invoices: linked.length > 0 ? linked : invoices,
+                    taskPurpose: baseDraft.purpose,
+                    dialogueContext: effectiveNote || undefined,
+                    employee,
+                    legalEntityId: baseDraft.actor.legalEntityId,
+                    legalEntityName: selectedOrg?.legalEntityName ?? employee.legalEntityName,
+                    legalEntityTaxNumber: selectedOrg?.taxNumber ?? null,
+                    categories,
+                    formSchemas,
+                    rules,
+                    ruleOnly: true,
+                  });
+                })
+              )
+            : [];
+        const ruleRecByItemId = new Map(
+          deterministicRuleRecs.map((r) => [r.itemId, r])
+        );
+
         const allAutoRuleResolved =
           !userNote &&
           scoringResults.length > 0 &&
-          scoringResults.every(
-            (sr) =>
+          scoringResults.every((sr) => {
+            if (sr.hasCriticalConflict) return false;
+            if (
               sr.decision === 'AUTO_DRAFT' &&
               !sr.requiresLlmDisambiguation &&
               Boolean(sr.topCategoryId)
-          );
+            ) {
+              return true;
+            }
+            const ruleRec = ruleRecByItemId.get(sr.itemId);
+            return Boolean(
+              !options?.forceRecompute &&
+                ruleRec &&
+                ruleRec.source === 'rule' &&
+                ruleRec.recommendedCategoryId &&
+                allowedCategoryIds.has(ruleRec.recommendedCategoryId) &&
+                !ruleRec.question
+            );
+          });
 
         if (allAutoRuleResolved) {
           sources.add('rule_first_zero_llm');
           const catMap = new Map(sectorAllowedCategories.map((c) => [c.id, c]));
           const itemPatches = scoringResults.map((sr) => {
             const item = baseDraft.items.find((it) => it.id === sr.itemId)!;
-            const top = sr.candidates[0];
+            const ruleRec = ruleRecByItemId.get(sr.itemId);
+            const chosenCatId =
+              sr.decision === 'AUTO_DRAFT' && sr.topCategoryId
+                ? sr.topCategoryId
+                : ruleRec?.recommendedCategoryId ?? sr.topCategoryId;
+            const top = sr.candidates.find((c) => c.categoryId === chosenCatId) ?? sr.candidates[0];
             const alts = sr.candidates
-              .slice(1, 3)
-              .filter((c) => c.score > 0)
+              .filter((c) => c.categoryId !== chosenCatId && c.score > 0)
+              .slice(0, 2)
               .map((c) => c.categoryId);
             const missingFields = computeMissingFormFields(
-              sr.topCategoryId,
+              chosenCatId,
               item.fields,
               formSchemas
             );
-            const evidenceText = top?.evidence.join('；') || '命中确定性规则与证据评分';
+            const evidenceText =
+              top?.evidence.join('；') || ruleRec?.reason || '命中确定性规则与发票品目分类';
             return {
               itemId: sr.itemId,
-              recommendedCategoryId: sr.topCategoryId,
+              recommendedCategoryId: chosenCatId,
               alternatives: alts,
               purpose: null,
               extractedFields: {},
-              reason: `[规则优先·证据分 ${sr.topScore}/100] ${evidenceText}`,
+              reason: `[规则优先·0 Token] ${evidenceText}`,
               missingFields,
               needsReview: true,
               question: null,
