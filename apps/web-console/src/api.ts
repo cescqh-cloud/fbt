@@ -4,6 +4,7 @@ import type {
   AgentSessionRecord,
   AgentToolTraceItem,
   AiAnalysisReport,
+  AnalysisRunRecord,
   ApiCallLogRecord,
   CapabilityReport,
   ClassificationFeedback,
@@ -25,6 +26,7 @@ import type {
   ReimbursementTaskRecord,
   Role,
   TaskStepRecord,
+  UnifiedReviewResponse,
   ValidationResult,
 } from '@ai-reimbursement/shared';
 
@@ -132,6 +134,10 @@ export interface SettingsResponse {
   fenbeitongExpenseOnlyMode?: boolean;
   fenbeitongApprovalFlowAuthorized: boolean;
   secretsStoredServerSideOnly: boolean;
+  featureFlags?: {
+    simpleWorkbench: boolean;
+    unifiedAnalysis: boolean;
+  };
   limits: {
     maxFileMb: number;
     maxFilesPerTask: number;
@@ -608,6 +614,66 @@ export const api = {
     request<ValidationResult>(`/api/tasks/${encodeURIComponent(taskId)}/validate`, {
       method: 'POST',
     }),
+  startAnalysisRun: (
+    taskId: string,
+    body?: { userNote?: string; scenario?: string; forceRecompute?: boolean }
+  ) =>
+    request<{
+      runId: string;
+      run: AnalysisRunRecord;
+      detail: TaskDetail;
+      review: UnifiedReviewResponse;
+    }>(`/api/tasks/${encodeURIComponent(taskId)}/analysis-runs`, {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  getAnalysisRun: (taskId: string, runId: string) =>
+    request<{ run: AnalysisRunRecord }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/analysis-runs/${encodeURIComponent(runId)}`
+    ),
+  getUnifiedReview: (taskId: string) =>
+    request<UnifiedReviewResponse>(`/api/tasks/${encodeURIComponent(taskId)}/review`),
+  patchTaskEvents: (
+    taskId: string,
+    body: {
+      expectedRevision: number;
+      events: Array<{
+        id?: string;
+        title: string;
+        scenario?: string | null;
+        invoiceIds: string[];
+        travelApplicationId?: string | null;
+      }>;
+    }
+  ) =>
+    request<{ detail: TaskDetail; review: UnifiedReviewResponse }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/events`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }
+    ),
+  submitReviewAnswers: (
+    taskId: string,
+    body: {
+      expectedRevision: number;
+      scenario?: string;
+      answers: Array<{
+        field: string;
+        value: string | number | boolean;
+        scope?: 'task' | 'event' | 'item';
+        targetIds?: string[];
+        eventId?: string | null;
+      }>;
+    }
+  ) =>
+    request<{ detail: TaskDetail; review: UnifiedReviewResponse }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/answers`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
+    ),
   createPreview: (taskId: string) =>
     request<ConfirmationPreview>(`/api/tasks/${encodeURIComponent(taskId)}/preview`, {
       method: 'POST',
