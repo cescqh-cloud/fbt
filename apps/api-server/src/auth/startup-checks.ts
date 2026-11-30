@@ -64,30 +64,30 @@ export function evaluateStartupSecurityChecks(
       : '仅隔离 Mock 环境允许切换测试员工',
   });
 
-  // 4. 生产 HTTP 邮箱绑定关闭检查
-  const mailboxHttpBindingAllowed = isProd ? false : Boolean(config.mailboxAllowHttpBinding);
+  // 4. 邮箱绑定 HTTP 策略（默认关闭；若运维显式配置 MAILBOX_ALLOW_HTTP_BINDING=true 则允许保持现有 HTTP 入口）
+  const mailboxHttpBindingAllowed = Boolean(config.mailboxAllowHttpBinding);
   checks.push({
     id: 'mailbox_http_binding',
-    level: isProd && config.mailboxAllowHttpBinding ? 'WARNING' : 'PASS',
-    title: '邮箱授权码 HTTPS 传输保护',
+    level: isProd && mailboxHttpBindingAllowed ? 'WARNING' : 'PASS',
+    title: '邮箱授权码传输保护',
     detail: isProd
-      ? config.mailboxAllowHttpBinding
-        ? '检测到配置了 MAILBOX_ALLOW_HTTP_BINDING=true，M1.5.1 生产环境已强制忽略该例外并禁止明文 HTTP 绑定；请尽快切换 Nginx HTTPS 并评估轮换历史通过 HTTP 录入的邮箱授权码'
-        : '生产环境已禁止明文 HTTP 提交邮箱授权码，仅允许 HTTPS 或本机可信 HTTPS 反代'
+      ? mailboxHttpBindingAllowed
+        ? '已按运维显式配置启用 MAILBOX_ALLOW_HTTP_BINDING=true，保持现有 HTTP 入口可用；仍强制钉钉本人会话、CSRF 校验、AES-GCM 加密与不回显脱敏（提示：HTTP 链路无 TLS 加密）'
+        : '默认禁止明文 HTTP 提交邮箱授权码，需 HTTPS 入口或显式配置 MAILBOX_ALLOW_HTTP_BINDING=true'
       : mailboxHttpBindingAllowed
-        ? '非生产环境显式允许 HTTP 邮箱绑定（仅测试用途）'
+        ? '非生产环境显式允许 HTTP 邮箱绑定'
         : '已要求 HTTPS 或可信本地 HTTPS 反代',
   });
 
-  // 5. HTTPS 代理与公网临时文件地址检查
+  // 5. 入口协议与临时文件地址检查（兼容现有 HTTP 入口）
   const publicUrlIsHttps =
     !config.publicFileBaseUrl || config.publicFileBaseUrl.trim().toLowerCase().startsWith('https://');
   checks.push({
     id: 'https_proxy',
     level: isProd && (!config.mailboxTrustedHttpsProxy || !publicUrlIsHttps) ? 'WARNING' : 'PASS',
-    title: 'HTTPS 反代与签名临时链接传输安全',
+    title: '入口协议与签名临时链接说明',
     detail: isProd
-      ? `可信本地 HTTPS 反代=${Boolean(config.mailboxTrustedHttpsProxy)}；临时文件基础地址HTTPS=${publicUrlIsHttps}`
+      ? `当前运行于 ${config.mailboxTrustedHttpsProxy ? 'HTTPS反代' : 'HTTP'} 模式；临时文件基础地址HTTPS=${publicUrlIsHttps}（Cookie 按请求协议自动适配 Secure 标记，确保 HTTP 入口可正常登录）`
       : '非生产环境不强制公网 HTTPS',
   });
 

@@ -41,7 +41,7 @@ export interface ServerConfig {
   mailboxEncryptionKeyPath?: string;
   /** 仅在本机反向代理覆盖 X-Forwarded-Proto 后显式启用。 */
   mailboxTrustedHttpsProxy?: boolean;
-  /** 用户明确选择在 HTTP 入口开放本人邮箱绑定（生产环境 M1.5.1 起强制忽略此例外）。 */
+  /** 默认关闭；仅当运维明确选择保持现有 HTTP 入口并显式配置 MAILBOX_ALLOW_HTTP_BINDING=true 时允许本人 HTTP 绑定邮箱。 */
   mailboxAllowHttpBinding?: boolean;
   /** 允许模型管理访问的额外内网主机白名单（逗号分隔，例如 "10.0.1.5,llm.corp.internal"） */
   llmAllowedIntranetHosts?: string[];

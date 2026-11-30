@@ -783,32 +783,78 @@ describe('M1.5.1 安全加固权限矩阵与回归测试', () => {
     }
   });
 
-  it('S07: 生产环境强制禁止 HTTP 邮箱授权码绑定；HTTPS 反代签发 Secure Cookie；CSRF 与登录失败限速生效', async () => {
+  it('S07: 生产环境默认禁止 HTTP 邮箱绑定、显式配置可保持现有 HTTP 入口；Cookie 按协议适配；CSRF 与登录限速生效', async () => {
     const dir = makeDir('ai-reimb-sec-http-');
     const htpasswdPath = makeHtpasswd(dir, { admin: 'StrongPass#2026' });
-    const { rt } = await bootSecurityApp({
+
+    // 场景 A：生产默认配置（未显式开启 MAILBOX_ALLOW_HTTP_BINDING）-> 明文 HTTP 提交邮箱授权码返回 403 且不泄露授权码
+    const { rt: rtDefault } = await bootSecurityApp({
       appEnv: 'production',
       authHtpasswdFile: htpasswdPath,
-      mailboxAllowHttpBinding: true, // 生产环境应强制忽略该例外！
+      mailboxAllowHttpBinding: false,
       mailboxTrustedHttpsProxy: true,
       loginRateLimitMaxAttempts: 3,
       loginRateLimitWindowMs: 60_000,
     });
-    seedProdEmployees(rt, 'production');
-
+    seedProdEmployees(rtDefault, 'production');
     const empACookie = issueDingTalkCookie('EMP-A').cookie;
 
-    // 1. 生产环境明文 HTTP 提交邮箱授权码一律 403，且绝不泄露授权码
-    const httpBind = await rt.app.inject({
+    const httpBindBlocked = await rtDefault.app.inject({
       method: 'PUT',
       url: '/api/mailbox',
       headers: { cookie: empACookie },
-      payload: { email: 'user@qq.com', authorizationCode: 'TOPSECRETCODE1234' },
+      payload: { email: '123456@qq.com', authorizationCode: 'topsecretcodexyz' },
     });
-    expect(httpBind.statusCode).toBe(403);
-    expect(httpBind.body).not.toContain('TOPSECRETCODE1234');
+    expect(httpBindBlocked.statusCode).toBe(403);
+    expect(httpBindBlocked.body).not.toContain('topsecretcodexyz');
 
-    // 2. 经本机可信 HTTPS 反代登录时，Cookie 附带 HttpOnly、SameSite=Lax、Secure
+    // 场景 B：显式保持现有 HTTP 入口（MAILBOX_ALLOW_HTTP_BINDING=true）-> 已登录钉钉本人可绑定，响应与审计不回显授权码，HTTP 登录 Cookie 不带 Secure 确保可用
+    const { rt } = await bootSecurityApp(
+      {
+        appEnv: 'production',
+        authHtpasswdFile: htpasswdPath,
+        mailboxAllowHttpBinding: true,
+        mailboxTrustedHttpsProxy: true,
+        loginRateLimitMaxAttempts: 3,
+        loginRateLimitWindowMs: 60_000,
+      },
+      {
+        mailboxConnector: {
+          verify: async () => {},
+          scan: async function* () {},
+        },
+      }
+    );
+    seedProdEmployees(rt, 'production');
+
+    const httpBindAllowed = await rt.app.inject({
+      method: 'PUT',
+      url: '/api/mailbox',
+      headers: { cookie: empACookie },
+      payload: { email: '123456@qq.com', authorizationCode: 'topsecretcodexyz' },
+    });
+    expect(httpBindAllowed.statusCode).toBe(200);
+    expect(httpBindAllowed.body).not.toContain('topsecretcodexyz');
+    const mailAudits = rt.repo.listAuditEvents({
+      tenantId: DEFAULT_TENANT_ID,
+      environment: 'production',
+      action: 'mailbox:bind',
+    });
+    expect(mailAudits.length).toBeGreaterThan(0);
+    expect(JSON.stringify(mailAudits)).not.toContain('topsecretcodexyz');
+
+    // 2. 现有 HTTP 入口登录 Cookie 不带 Secure（确保 HTTP 浏览器正常保持会话），HTTPS 反代则自动附带 Secure
+    const httpLogin = await rt.app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { username: 'admin', password: 'StrongPass#2026' },
+    });
+    expect(httpLogin.statusCode).toBe(200);
+    const httpCookie = String(httpLogin.headers['set-cookie'] ?? '');
+    expect(httpCookie).toContain('HttpOnly');
+    expect(httpCookie).toContain('SameSite=Lax');
+    expect(httpCookie).not.toContain('Secure');
+
     const httpsLogin = await rt.app.inject({
       method: 'POST',
       url: '/api/auth/login',
@@ -816,10 +862,10 @@ describe('M1.5.1 安全加固权限矩阵与回归测试', () => {
       payload: { username: 'admin', password: 'StrongPass#2026' },
     });
     expect(httpsLogin.statusCode).toBe(200);
-    const setCookie = String(httpsLogin.headers['set-cookie'] ?? '');
-    expect(setCookie).toContain('HttpOnly');
-    expect(setCookie).toContain('SameSite=Lax');
-    expect(setCookie).toContain('Secure');
+    const httpsCookie = String(httpsLogin.headers['set-cookie'] ?? '');
+    expect(httpsCookie).toContain('HttpOnly');
+    expect(httpsCookie).toContain('SameSite=Lax');
+    expect(httpsCookie).toContain('Secure');
 
     // 3. 跨站 CSRF 写入请求（伪造 Origin / Sec-Fetch-Site: cross-site）严格 403 且无副作用
     const csrfOrigin = await rt.app.inject({
