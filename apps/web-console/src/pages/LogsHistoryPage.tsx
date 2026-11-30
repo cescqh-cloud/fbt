@@ -33,6 +33,7 @@ interface Props {
   tasks: ReimbursementTaskRecord[];
   selectedTaskDetail: TaskDetail | null;
   isMock: boolean;
+  canReadGlobalLogs?: boolean;
   onSelectTask: (taskId: string) => Promise<void>;
   onDeleteTask?: (taskId: string) => Promise<void>;
   onClearAllTasks?: () => Promise<void>;
@@ -59,6 +60,7 @@ export function LogsHistoryPage({
   tasks,
   selectedTaskDetail,
   isMock,
+  canReadGlobalLogs = false,
   onSelectTask,
   onDeleteTask,
   onClearAllTasks,
@@ -76,16 +78,23 @@ export function LogsHistoryPage({
 
   const loadLogs = async () => {
     try {
-      const res = await api.getAllLogs();
-      setLogs(res.logs);
+      if (canReadGlobalLogs) {
+        const res = await api.getAllLogs();
+        setLogs(res.logs);
+      } else if (selectedTaskDetail?.task.id) {
+        const res = await api.getTaskLogs(selectedTaskDetail.task.id);
+        setLogs(res.logs);
+      } else {
+        setLogs([]);
+      }
     } catch {
-      // ignore
+      setLogs([]);
     }
   };
 
   useEffect(() => {
     loadLogs();
-  }, [selectedTaskDetail?.task.id, selectedTaskDetail?.task.updatedAt]);
+  }, [canReadGlobalLogs, selectedTaskDetail?.task.id, selectedTaskDetail?.task.updatedAt]);
 
   const handleReconcile = async (taskId: string) => {
     setBusy(true);
@@ -368,7 +377,13 @@ export function LogsHistoryPage({
         </Card>
       )}
 
-      <Card title="脱敏接口调用审计日志（不含密钥、完整票号与税号）">
+      <Card
+        title={
+          canReadGlobalLogs
+            ? '脱敏接口调用审计日志（不含密钥、完整票号与税号）'
+            : '当前报销单脱敏执行日志（仅本人可见）'
+        }
+      >
         <Table
           size="small"
           rowKey="id"
@@ -412,7 +427,11 @@ export function LogsHistoryPage({
             <Alert
               type={ssoLinks.isMock ? 'warning' : 'success'}
               showIcon
-              message={ssoLinks.isMock ? '当前为 MOCK 模式预览' : '官方免登链接已签发（有效期 90 天）'}
+              message={
+                ssoLinks.isMock
+                  ? '当前为 MOCK 模式预览'
+                  : '官方免登链接已签发（有效期由分贝通官方接口决定，本系统不缓存）'
+              }
               description={ssoLinks.note}
             />
             <Space wrap>
