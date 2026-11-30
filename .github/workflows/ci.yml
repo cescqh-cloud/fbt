@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'feat/**']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Typecheck, Build & Test (Mock/Isolated)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify no real secrets are committed
+        run: |
+          if git ls-files | grep -E '(^\.env$|\.key$|\.pem$|\.htpasswd$)'; then
+            echo "ERROR: sensitive config or secret file is tracked in git!"
+            exit 1
+          fi
+
+      - name: Build all workspace packages
+        run: pnpm build
+
+      - name: Run full automated test suite
+        env:
+          APP_ENV: mock
+          ENABLE_PRODUCTION_WRITES: 'false'
+        run: pnpm test
