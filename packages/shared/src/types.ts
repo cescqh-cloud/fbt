@@ -123,6 +123,10 @@ export interface ReimbursementDraft {
   schemaVersion: string;
   policyVersion: string;
   updatedAt: string;
+  /** M1.5.2：报销业务事件建议/确认分组（不影响分贝通费用单拆分契约） */
+  events?: ReimbursementEventGroup[];
+  /** M1.5.2：员工手动确认过的字段保护列表（重新分析时不得静默覆盖） */
+  confirmedFields?: string[];
 }
 
 export type TaskStatus =
@@ -518,4 +522,164 @@ export interface AuditEventRecord {
   reason: string | null;
   metadata: Record<string, unknown> | null;
   createdAt: string;
+}
+
+// ===== M1.5.2：确定性报销编排、报销事件归组与统一预审契约 =====
+
+export type OrchestrationStage =
+  | 'INGEST'
+  | 'RECOGNIZE'
+  | 'NORMALIZE'
+  | 'GROUP_CANDIDATES'
+  | 'CLASSIFY'
+  | 'VALIDATE'
+  | 'READY'
+  | 'NEEDS_INPUT'
+  | 'PREVIEW'
+  | 'CONFIRM'
+  | 'PUSH'
+  | 'RECONCILE';
+
+export type FriendlyPushStatus =
+  | 'RECOGNIZING'
+  | 'NEEDS_INPUT'
+  | 'READY_TO_CONFIRM'
+  | 'PUSHING'
+  | 'EXPENSE_CREATED'
+  | 'PARTIAL_OR_RECONCILE'
+  | 'FAILED_RETRYABLE'
+  | 'FAILED_FINAL'
+  | 'CANCELLED';
+
+export const FRIENDLY_PUSH_STATUS_LABELS: Record<FriendlyPushStatus, string> = {
+  RECOGNIZING: '识别中',
+  NEEDS_INPUT: '待补充',
+  READY_TO_CONFIRM: '可确认',
+  PUSHING: '推送中',
+  EXPENSE_CREATED: '已生成待报销费用',
+  PARTIAL_OR_RECONCILE: '部分成功/待核对',
+  FAILED_RETRYABLE: '失败可重试',
+  FAILED_FINAL: '推送失败',
+  CANCELLED: '已取消',
+};
+
+export type EventEvidenceLevel = 'strong' | 'weak' | 'single' | 'manual';
+
+export interface ReimbursementEventGroup {
+  id: string;
+  title: string;
+  scenario: string | null;
+  invoiceIds: string[];
+  itemIds: string[];
+  totalAmount: Money;
+  invoiceCount: number;
+  currency: string;
+  legalEntityId: string;
+  travelApplicationId: string | null;
+  dateRange: { start: string | null; end: string | null };
+  evidenceLevel: EventEvidenceLevel;
+  evidence: string[];
+  userLocked: boolean;
+}
+
+export type ReviewIssueSeverity = 'BLOCK' | 'NEEDS_INPUT' | 'WARNING' | 'INFO';
+
+export interface ReviewIssue {
+  id: string;
+  code: string;
+  severity: ReviewIssueSeverity;
+  blocksPush: boolean;
+  targetId: string | null;
+  targetType: 'task' | 'event' | 'item' | 'invoice' | 'file';
+  field: string | null;
+  message: string;
+  action: string;
+  policyRef: {
+    policyId: string;
+    policyBasis: string;
+    policyVersion: string;
+  } | null;
+  evidence: string[];
+  source: 'rule' | 'voucher_policy' | 'system';
+}
+
+export interface ReviewQuestion {
+  id: string;
+  field: string;
+  label: string;
+  prompt: string;
+  inputType: 'text' | 'select' | 'number' | 'date';
+  required: boolean;
+  scope: 'task' | 'event' | 'item';
+  targetIds: string[];
+  eventId: string | null;
+  options?: Array<{ label: string; value: string }>;
+  currentValue?: string | number | null;
+  policyBasis?: string | null;
+}
+
+export type AnalysisRunStatus =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'STALE_DISCARDED';
+
+export interface AnalysisSuggestedPatch {
+  targetType: 'draft' | 'item' | 'event';
+  targetId: string;
+  field: string;
+  suggestedValue: unknown;
+  reason: string;
+  applied: boolean;
+  skippedReason?: string;
+}
+
+export interface AnalysisRunRecord {
+  id: string;
+  taskId: string;
+  tenantId: string;
+  environment: Environment;
+  employeeId: string;
+  revision: number;
+  appliedRevision: number | null;
+  inputHash: string;
+  stage: OrchestrationStage;
+  status: AnalysisRunStatus;
+  deduplicated: boolean;
+  invoiceIds: string[];
+  events: ReimbursementEventGroup[];
+  suggestedPatches: AnalysisSuggestedPatch[];
+  issues: ReviewIssue[];
+  questions: ReviewQuestion[];
+  summary: string;
+  sources: string[];
+  policyVersion: string;
+  modelTraceId: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UnifiedReviewResponse {
+  taskId: string;
+  revision: number;
+  stage: OrchestrationStage;
+  friendlyStatus: FriendlyPushStatus;
+  friendlyStatusLabel: string;
+  canConfirm: boolean;
+  precheckDisclaimer: string;
+  postPushDisclaimer: string | null;
+  policyVersion: string;
+  totalAmount: Money;
+  invoiceCount: number;
+  failedFileCount: number;
+  events: ReimbursementEventGroup[];
+  issues: ReviewIssue[];
+  questions: ReviewQuestion[];
+  confirmedFields: string[];
+  unverifiedScopes: string[];
+  latestAnalysisRunId: string | null;
+  summary: string;
 }

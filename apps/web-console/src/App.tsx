@@ -72,6 +72,7 @@ import { LogsHistoryPage } from './pages/LogsHistoryPage';
 import { MemoryPage } from './pages/MemoryPage';
 import { RulesPage } from './pages/RulesPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { SimpleWorkbench } from './features/reimbursement/SimpleWorkbench';
 
 const { Header, Sider, Content } = Layout;
 const { Text } = Typography;
@@ -112,6 +113,7 @@ export function App() {
   }, []);
   const isMobile = screens.md === undefined ? viewportWidth < 768 : !screens.md;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [workbenchMode, setWorkbenchMode] = useState<'simple' | 'pro'>('simple');
 
   // 认证与钉钉免登状态机
   const [authPhase, setAuthPhase] = useState<AuthPhase>('checking');
@@ -1031,21 +1033,60 @@ export function App() {
               setActiveKey('workbench');
             }} />}
             {activeKey === 'workbench' && (
-              <InvoiceWorkbenchPage
-                taskDetail={activeTaskDetail}
-                currentEmployee={currentEmployee}
-                organizations={organizations}
-                categories={categories}
-                samples={samples}
-                isMock={isMock}
-                expenseOnlyMode={settings?.fenbeitongExpenseOnlyMode !== false}
-                aiAnalyzerStatus={settings?.providers.aiAnalyzer}
-                onCreateTask={handleCreateTask}
-                onRefreshTask={handleRefreshTask}
-                onGoDraft={() => setActiveKey('draft')}
-                onGoLogs={() => setActiveKey('logs')}
-                onOpenFenbeitongJump={handleOpenJumpModal}
-              />
+              settings?.featureFlags?.simpleWorkbench !== false && workbenchMode === 'simple' ? (
+                <SimpleWorkbench
+                  taskDetail={activeTaskDetail}
+                  currentEmployee={currentEmployee}
+                  organizations={organizations}
+                  categories={categories}
+                  samples={samples}
+                  isMock={isMock}
+                  expenseOnlyMode={settings?.fenbeitongExpenseOnlyMode !== false}
+                  onCreateTask={handleCreateTask}
+                  onRefreshTask={handleRefreshTask}
+                  onSwitchToProMode={() => setWorkbenchMode('pro')}
+                  onGoLogs={() => setActiveKey('logs')}
+                  onOpenFenbeitongJump={handleOpenJumpModal}
+                />
+              ) : (
+                <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                  {settings?.featureFlags?.simpleWorkbench !== false && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        padding: '6px 12px',
+                        borderRadius: 8,
+                        background: '#eff6ff',
+                        border: '1px solid #bfdbfe',
+                      }}
+                    >
+                      <Text style={{ fontSize: 12, color: '#1e3a8a' }}>
+                        当前为专业模式（含完整明细归属、AI 对话与凭证条款拆解）
+                      </Text>
+                      <Button size="small" type="link" onClick={() => setWorkbenchMode('simple')}>
+                        切回简洁工作台
+                      </Button>
+                    </div>
+                  )}
+                  <InvoiceWorkbenchPage
+                    taskDetail={activeTaskDetail}
+                    currentEmployee={currentEmployee}
+                    organizations={organizations}
+                    categories={categories}
+                    samples={samples}
+                    isMock={isMock}
+                    expenseOnlyMode={settings?.fenbeitongExpenseOnlyMode !== false}
+                    aiAnalyzerStatus={settings?.providers.aiAnalyzer}
+                    onCreateTask={handleCreateTask}
+                    onRefreshTask={handleRefreshTask}
+                    onGoDraft={() => setActiveKey('draft')}
+                    onGoLogs={() => setActiveKey('logs')}
+                    onOpenFenbeitongJump={handleOpenJumpModal}
+                  />
+                </Space>
+              )
             )}
             {activeKey === 'draft' && (
               <DraftPage

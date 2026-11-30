@@ -73,3 +73,40 @@ export const createRuleBodySchema = z.object({
   disambiguationQuestion: z.string().nullable().default(null),
   enabled: z.boolean().default(true),
 });
+
+export const createAnalysisRunBodySchema = z.object({
+  userNote: z.string().trim().max(1000).optional(),
+  scenario: z.string().trim().max(64).optional(),
+  forceRecompute: z.boolean().optional().default(false),
+});
+
+export const patchEventsBodySchema = z.object({
+  expectedRevision: z.number().int().positive(),
+  events: z
+    .array(
+      z.object({
+        id: z.string().trim().max(64).optional(),
+        title: z.string().trim().min(1).max(120),
+        scenario: z.string().trim().max(64).nullable().optional(),
+        invoiceIds: z.array(z.string().min(1)).min(1),
+        travelApplicationId: z.string().trim().max(64).nullable().optional(),
+      })
+    )
+    .min(1),
+});
+
+export const submitAnswersBodySchema = z.object({
+  expectedRevision: z.number().int().positive(),
+  scenario: z.string().trim().max(64).optional(),
+  answers: z
+    .array(
+      z.object({
+        field: z.string().trim().min(1).max(80),
+        value: z.union([z.string().max(500), z.number(), z.boolean()]),
+        scope: z.enum(['task', 'event', 'item']).optional().default('task'),
+        targetIds: z.array(z.string().min(1)).optional(),
+        eventId: z.string().trim().max(64).nullable().optional(),
+      })
+    )
+    .min(1),
+});

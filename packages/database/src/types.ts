@@ -2,6 +2,7 @@ import type {
   ActorContext,
   AgentMemoryRecord,
   AgentSessionRecord,
+  AnalysisRunRecord,
   ApiCallLogRecord,
   ApprovalStatus,
   AuditEventRecord,
@@ -246,4 +247,11 @@ export interface ReimbursementRepository {
   revokeSession(sessionId: string, expiresAt: string, reason: string): void;
   isSessionRevoked(sessionId: string): boolean;
   purgeExpiredRevokedSessions(): number;
+
+  // M1.5.2：统一分析运行记录
+  createAnalysisRun(run: AnalysisRunRecord): AnalysisRunRecord;
+  updateAnalysisRun(run: AnalysisRunRecord): AnalysisRunRecord;
+  getAnalysisRun(id: string): AnalysisRunRecord | null;
+  getLatestAnalysisRunByTask(taskId: string): AnalysisRunRecord | null;
+  findCompletedAnalysisRunByHash(taskId: string, inputHash: string): AnalysisRunRecord | null;
 }

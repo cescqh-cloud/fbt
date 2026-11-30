@@ -387,3 +387,36 @@ CREATE TABLE IF NOT EXISTS revoked_sessions (
 CREATE INDEX IF NOT EXISTS idx_revoked_sessions_exp
   ON revoked_sessions(expires_at);
 `;
+
+export const ORCHESTRATION_RUNS_MIGRATION_ID = '004_m152_orchestration_runs';
+
+export const ORCHESTRATION_RUNS_SQL = `
+-- M1.5.2：统一确定性报销分析运行记录（支持乐观锁丢弃过期结果与 inputHash 去重）
+CREATE TABLE IF NOT EXISTS analysis_runs (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES reimbursement_task(id) ON DELETE CASCADE,
+  tenant_id TEXT NOT NULL,
+  environment TEXT NOT NULL,
+  employee_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  applied_revision INTEGER,
+  input_hash TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  status TEXT NOT NULL,
+  deduplicated INTEGER NOT NULL DEFAULT 0,
+  summary TEXT NOT NULL DEFAULT '',
+  result_json TEXT NOT NULL,
+  policy_version TEXT NOT NULL,
+  model_trace_id TEXT,
+  error_code TEXT,
+  error_message TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_analysis_runs_task_time
+  ON analysis_runs(task_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_analysis_runs_task_hash
+  ON analysis_runs(task_id, input_hash, status);
+`;

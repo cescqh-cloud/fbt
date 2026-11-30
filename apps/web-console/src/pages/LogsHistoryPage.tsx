@@ -40,6 +40,22 @@ interface Props {
   onRefreshAll: () => Promise<void>;
 }
 
+const FRIENDLY_TASK_STATUS: Record<string, string> = {
+  RECEIVED: '待补充',
+  RECOGNIZING: '识别中',
+  CLASSIFYING: '识别中',
+  NEEDS_INPUT: '待补充',
+  DRAFT_READY: '可确认',
+  AWAITING_CONFIRMATION: '可确认',
+  QUEUED: '推送中',
+  EXECUTING: '推送中',
+  SUBMITTED: '已生成待报销费用',
+  FAILED_RETRYABLE: '失败可重试',
+  FAILED_FINAL: '推送失败',
+  RECONCILIATION_REQUIRED: '部分成功/待核对',
+  CANCELLED: '已取消',
+};
+
 const STATUS_COLOR: Record<string, string> = {
   RECEIVED: 'default',
   RECOGNIZING: 'processing',
@@ -209,19 +225,23 @@ export function LogsHistoryPage({
               ),
             },
             {
-              title: '状态',
+              title: '推送状态',
               dataIndex: 'status',
               render: (s: ReimbursementTaskRecord['status'], rec) => (
                 <Tag color={STATUS_COLOR[s] ?? 'default'}>
-                  {rec.statusLabel || TASK_STATUS_LABELS[s] || s}
+                  {FRIENDLY_TASK_STATUS[s] || rec.statusLabel || TASK_STATUS_LABELS[s] || s}
                 </Tag>
               ),
             },
             {
-              title: '审批进度',
+              title: '审批/付款进度',
               dataIndex: 'approvalStatus',
-              render: (s: ReimbursementTaskRecord['approvalStatus']) => (
-                <Tag color="blue">{APPROVAL_STATUS_LABELS[s] ?? s}</Tag>
+              render: (s: ReimbursementTaskRecord['approvalStatus'], rec) => (
+                <Tag color={s === 'APPROVED' ? 'green' : 'blue'}>
+                  {rec.status === 'SUBMITTED' && (s === 'NOT_SUBMITTED' || s === 'UNKNOWN')
+                    ? '待分贝通选审批人（以分贝通为准）'
+                    : APPROVAL_STATUS_LABELS[s] ?? s}
+                </Tag>
               ),
             },
             {
