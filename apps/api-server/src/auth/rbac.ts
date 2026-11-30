@@ -19,6 +19,8 @@ export type SecurityAction =
   | 'memory:write_l4'
   | 'memory:delete_l4'
   | 'feedback:read_all'
+  | 'feedback:review'
+  | 'admin:quality_read'
   | 'logs:read_global'
   | 'audit:read'
   | 'roles:manage'
@@ -46,6 +48,8 @@ export const ACTION_ROLE_MATRIX: Record<SecurityAction, readonly Role[]> = {
   'memory:write_l4': ['POLICY_ADMIN'],
   'memory:delete_l4': ['POLICY_ADMIN'],
   'feedback:read_all': ['FINANCE_REVIEWER', 'POLICY_ADMIN', 'SYSTEM_ADMIN'],
+  'feedback:review': ['FINANCE_REVIEWER', 'POLICY_ADMIN'],
+  'admin:quality_read': ['FINANCE_REVIEWER', 'POLICY_ADMIN', 'SYSTEM_ADMIN'],
   'logs:read_global': ['SYSTEM_ADMIN', 'DEV_OPERATOR', 'FINANCE_REVIEWER'],
   'audit:read': ['SYSTEM_ADMIN', 'FINANCE_REVIEWER', 'POLICY_ADMIN'],
   'roles:manage': ['SYSTEM_ADMIN'],
@@ -104,6 +108,8 @@ const REGISTERED_API_PATTERNS: Array<{ method: string; pattern: RegExp }> = [
   { method: 'POST', pattern: /^\/api\/rules$/ },
   { method: 'DELETE', pattern: /^\/api\/rules\/[^/]+$/ },
   { method: 'GET', pattern: /^\/api\/feedback$/ },
+  { method: 'POST', pattern: /^\/api\/feedback\/[^/]+\/review$/ },
+  { method: 'GET', pattern: /^\/api\/admin\/quality$/ },
   { method: 'POST', pattern: /^\/api\/tasks$/ },
   { method: 'GET', pattern: /^\/api\/tasks$/ },
   { method: 'DELETE', pattern: /^\/api\/tasks$/ },
@@ -140,6 +146,7 @@ const REGISTERED_API_PATTERNS: Array<{ method: string; pattern: RegExp }> = [
   { method: 'GET', pattern: /^\/api\/memory$/ },
   { method: 'POST', pattern: /^\/api\/memory\/personal$/ },
   { method: 'DELETE', pattern: /^\/api\/memory\/personal$/ },
+  { method: 'POST', pattern: /^\/api\/memory\/candidates\/[^/]+\/confirm$/ },
   { method: 'POST', pattern: /^\/api\/memory\/cases$/ },
   { method: 'POST', pattern: /^\/api\/memory\/cases\/[^/]+\/review$/ },
   { method: 'POST', pattern: /^\/api\/memory\/policies$/ },
