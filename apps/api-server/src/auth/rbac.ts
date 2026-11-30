@@ -21,6 +21,7 @@ export type SecurityAction =
   | 'feedback:read_all'
   | 'feedback:review'
   | 'admin:quality_read'
+  | 'jobs:read_all'
   | 'logs:read_global'
   | 'audit:read'
   | 'roles:manage'
@@ -50,6 +51,7 @@ export const ACTION_ROLE_MATRIX: Record<SecurityAction, readonly Role[]> = {
   'feedback:read_all': ['FINANCE_REVIEWER', 'POLICY_ADMIN', 'SYSTEM_ADMIN'],
   'feedback:review': ['FINANCE_REVIEWER', 'POLICY_ADMIN'],
   'admin:quality_read': ['FINANCE_REVIEWER', 'POLICY_ADMIN', 'SYSTEM_ADMIN'],
+  'jobs:read_all': ['SYSTEM_ADMIN', 'DEV_OPERATOR', 'FINANCE_REVIEWER'],
   'logs:read_global': ['SYSTEM_ADMIN', 'DEV_OPERATOR', 'FINANCE_REVIEWER'],
   'audit:read': ['SYSTEM_ADMIN', 'FINANCE_REVIEWER', 'POLICY_ADMIN'],
   'roles:manage': ['SYSTEM_ADMIN'],
@@ -174,6 +176,11 @@ const REGISTERED_API_PATTERNS: Array<{ method: string; pattern: RegExp }> = [
   { method: 'GET', pattern: /^\/api\/security\/role-grants$/ },
   { method: 'POST', pattern: /^\/api\/security\/role-grants$/ },
   { method: 'DELETE', pattern: /^\/api\/security\/role-grants\/[^/]+$/ },
+  // M1.5.4 持久化任务队列与并发状态查询接口
+  { method: 'GET', pattern: /^\/api\/jobs$/ },
+  { method: 'GET', pattern: /^\/api\/jobs\/[^/]+$/ },
+  { method: 'GET', pattern: /^\/api\/tasks\/[^/]+\/jobs$/ },
+  { method: 'GET', pattern: /^\/api\/queue\/stats$/ },
 ];
 
 export function isRegisteredApiRoute(method: string, path: string): boolean {

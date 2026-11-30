@@ -13,6 +13,10 @@ export interface ZipExtractionLimits {
   maxEntries: number;
   maxFileBytes: number;
   maxTotalBytes: number;
+  /** 最大压缩比上限（默认 100），拦截高压缩比 ZIP Bomb */
+  maxCompressionRatio?: number;
+  /** 允许嵌套压缩包深度（默认 0，严禁递归展开嵌套 ZIP） */
+  maxDepth?: number;
 }
 
 export interface ZipExtractionResult {
@@ -20,6 +24,8 @@ export interface ZipExtractionResult {
   skippedCount: number;
   encryptedCount: number;
   redundantSecondarySkipped: number;
+  nestedArchiveSkipped?: number;
+  bombSuspectedSkipped?: number;
 }
 
 function decodeZipFileName(raw: Buffer, isUtf8: boolean): string {
@@ -97,9 +103,12 @@ export function extractInvoiceFilesFromZip(
   const secondaryFiles: MailAttachment[] = [];
   let skippedCount = 0;
   let encryptedCount = 0;
+  let nestedArchiveSkipped = 0;
+  let bombSuspectedSkipped = 0;
   let totalOutputBytes = 0;
   let cursor = cdOffset;
   const maxToInspect = Math.min(totalEntries, 200);
+  const maxCompressionRatio = Math.max(10, limits.maxCompressionRatio ?? 100);
 
   for (let idx = 0; idx < maxToInspect && cursor + 46 <= cdOffset + cdSize; idx += 1) {
     if (zipBuffer.readUInt32LE(cursor) !== CD_SIG) break;
@@ -127,6 +136,13 @@ export function extractInvoiceFilesFromZip(
     }
 
     const safeName = basename(decodedPath).trim();
+    // 禁止递归展开嵌套压缩包（防嵌套 ZIP 炸弹）
+    if (/\.(zip|rar|7z|tar|gz)$/i.test(safeName)) {
+      nestedArchiveSkipped += 1;
+      skippedCount += 1;
+      continue;
+    }
+
     const isPrimary = RECOGNIZABLE_EXT.test(safeName);
     const isSecondary = !isPrimary && ARCHIVE_SECONDARY_EXT.test(safeName);
     if (!isPrimary && !isSecondary) {
@@ -147,6 +163,18 @@ export function extractInvoiceFilesFromZip(
     }
 
     if (method !== 0 && method !== 8) {
+      skippedCount += 1;
+      continue;
+    }
+
+    // 高压缩比炸弹预检（仅针对压缩条目且解压体积 > 64KB）
+    if (
+      method === 8 &&
+      compSize > 0 &&
+      uncompSize > 64 * 1024 &&
+      uncompSize / compSize > maxCompressionRatio
+    ) {
+      bombSuspectedSkipped += 1;
       skippedCount += 1;
       continue;
     }
@@ -180,6 +208,18 @@ export function extractInvoiceFilesFromZip(
         });
       }
     } catch {
+      bombSuspectedSkipped += 1;
+      skippedCount += 1;
+      continue;
+    }
+
+    if (
+      method === 8 &&
+      compSize > 0 &&
+      content.length > 64 * 1024 &&
+      content.length / compSize > maxCompressionRatio
+    ) {
+      bombSuspectedSkipped += 1;
       skippedCount += 1;
       continue;
     }
@@ -213,6 +253,8 @@ export function extractInvoiceFilesFromZip(
       skippedCount,
       encryptedCount,
       redundantSecondarySkipped: secondaryFiles.length,
+      nestedArchiveSkipped,
+      bombSuspectedSkipped,
     };
   }
 
@@ -221,5 +263,7 @@ export function extractInvoiceFilesFromZip(
     skippedCount,
     encryptedCount,
     redundantSecondarySkipped: 0,
+    nestedArchiveSkipped,
+    bombSuspectedSkipped,
   };
 }
