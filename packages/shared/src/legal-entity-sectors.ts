@@ -295,7 +295,18 @@ export function resolveLegalEntitySectorProfile(input: {
     };
   }
 
-  // 名称关键词兜底（仅用于映射表未覆盖的极少数新设主体；Mock 测试主体不拦截）
+  // 名称关键词兜底（仅用于映射表未覆盖的主体；含“集团有限公司/集团股份有限公司”的非分公司主体优先归属“集团”）
+  if (/集团(?:股份)?有限公司$/.test(rawName) && !/分公司$/.test(rawName)) {
+    return {
+      matched: false,
+      matchSource: 'keyword_fallback',
+      region: '集团总部',
+      businessLine: '集团',
+      allowedSectors: ['集团', '饲料'],
+      preferredSector: '集团',
+      displayLabel: '集团（集团 / 饲料）',
+    };
+  }
   if (/饲料/.test(rawName)) {
     return {
       matched: false,

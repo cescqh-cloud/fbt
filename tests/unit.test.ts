@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { pickBestArchiveProject } from '@ai-reimbursement/fenbeitong-sdk';
 import {
   addMoney,
   compareMoney,
@@ -256,5 +257,87 @@ describe('共享基础工具与安全校验（单元测试）', () => {
     expect(recOffice.recommendedCategoryId).toBe('cat_feed_office');
     expect(recOffice.source).toBe('rule');
     expect(Date.now() - t0).toBeLessThan(1000);
+  });
+
+  it('饲料公司报销费用产生部门规范：集团职能选综合管理、各线条选运营、集团有限公司主体归属集团', () => {
+    const feedDeptProjects = [
+      { id: 'P-QIGUAN', name: '企管部' },
+      { id: 'P-FIN', name: '财务部' },
+      { id: 'P-RD', name: '研发部' },
+      { id: 'P-PROD', name: '生产部' },
+      { id: 'P-ZONGHE', name: '综合部' },
+      { id: 'P-ZGM', name: '综合管理' },
+      { id: 'P-OPS', name: '运营' },
+    ];
+
+    const pick = (deptPath: string, projects = feedDeptProjects) =>
+      pickBestArchiveProject({
+        archiveName: '饲料-费用承担部门',
+        requiredLabel: '费用产生部门',
+        projects,
+        categoryName: '交通费',
+        purpose: '出差交通',
+        deptPath,
+        preferredSubject: '',
+        preferredDept: '',
+      })?.name;
+
+    // 1. 集团总部职能各部门（含集团财务/集团研发/集团信息等）一律选「综合管理」
+    expect(pick('示例粮油食品集团有限公司 > 集团总部职能 > 集团信息')).toBe('综合管理');
+    expect(pick('示例粮油食品集团有限公司 > 集团总部职能 > 集团财务 > 集团财务共享')).toBe('综合管理');
+    expect(pick('示例粮油食品集团有限公司 > 集团总部职能 > 集团研发 > 集团研发综合')).toBe('综合管理');
+    expect(pick('示例粮油食品集团有限公司')).toBe('综合管理');
+
+    // 2. 各事业线 / 线条人员一律选「运营」
+    expect(pick('示例粮油食品集团有限公司 > 饲料事业线 > 饲料营销 > 华南大区')).toBe('运营');
+    expect(pick('示例粮油食品集团有限公司 > 饲料事业线 > 饲料营销 > 职能中心')).toBe('运营');
+    expect(pick('示例粮油食品集团有限公司 > 饲料事业线 > 饲料内务')).toBe('运营');
+    expect(pick('示例粮油食品集团有限公司 > 养殖事业线 > 养殖总部职能')).toBe('运营');
+    expect(pick('示例粮油食品集团有限公司 > 食品事业线 > 食品总部职能')).toBe('运营');
+    expect(pick('示例粮油食品集团有限公司 > 生物事业线 > 生物研发中心')).toBe('运营');
+
+    // 2.5 历史偏好旧名称平滑兼容（集团职能 -> 综合管理，集团线条 -> 运营）
+    expect(
+      pickBestArchiveProject({
+        archiveName: '饲料-费用承担部门',
+        requiredLabel: '费用产生部门',
+        projects: feedDeptProjects,
+        categoryName: '交通费',
+        purpose: '出差交通',
+        deptPath: '示例粮油食品集团有限公司 > 某部门',
+        preferredSubject: '',
+        preferredDept: '集团职能',
+      })?.name
+    ).toBe('综合管理');
+    expect(
+      pickBestArchiveProject({
+        archiveName: '饲料-费用承担部门',
+        requiredLabel: '费用产生部门',
+        projects: feedDeptProjects,
+        categoryName: '交通费',
+        purpose: '出差交通',
+        deptPath: '示例粮油食品集团有限公司 > 某部门',
+        preferredSubject: '',
+        preferredDept: '集团线条',
+      })?.name
+    ).toBe('运营');
+
+    // 3. 具体饲料厂科室仍按厂级部门精确匹配
+    expect(pick('示例粮油食品集团有限公司 > 饲料事业线 > 某饲料公司 > 生产部')).toBe('生产部');
+    expect(pick('示例粮油食品集团有限公司 > 饲料事业线 > 某饲料公司 > 财务部')).toBe('财务部');
+
+    // 4. 仅含「集团职能」的集团级档案保持向后兼容
+    expect(
+      pick('示例粮油食品集团有限公司 > 集团总部职能 > 集团信息', [
+        { id: 'G-1', name: '集团职能' },
+      ])
+    ).toBe('集团职能');
+
+    // 5. 含「粮油食品集团有限公司」的主体抬头兜底优先识别为「集团」而非「食配」
+    const groupProfile = resolveLegalEntitySectorProfile({
+      legalEntityName: '测试粮油食品集团有限公司',
+    });
+    expect(groupProfile?.businessLine).toBe('集团');
+    expect(groupProfile?.preferredSector).toBe('集团');
   });
 });

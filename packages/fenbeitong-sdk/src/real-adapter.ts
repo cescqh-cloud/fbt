@@ -1946,7 +1946,7 @@ function matchArchiveForRequiredLabel(
   );
 }
 
-function pickBestArchiveProject(params: {
+export function pickBestArchiveProject(params: {
   archiveName: string;
   requiredLabel: string;
   projects: Array<{ id: string; thirdId?: string; code?: string; name: string }>;
@@ -1964,23 +1964,95 @@ function pickBestArchiveProject(params: {
       const pExact = projects.find((p) => p.name === params.preferredDept)
         ?? projects.find((p) => p.name.includes(params.preferredDept));
       if (pExact) return pExact;
+      if (/集团职能/.test(params.preferredDept)) {
+        const mapped = projects.find((p) => /^综合管理$/.test(p.name))
+          ?? projects.find((p) => /综合管理/.test(p.name));
+        if (mapped) return mapped;
+      }
+      if (/集团线条|事业线|线条/.test(params.preferredDept)) {
+        const mapped = projects.find((p) => /^运营$/.test(p.name))
+          ?? projects.find((p) => /运营/.test(p.name));
+        if (mapped) return mapped;
+      }
     }
-    // 依据组织架构全路径按严格优先级智能匹配费用承担部门（如 集团总部职能 > 集团信息 -> 优先命中 集团职能，而非靠前排位的企管部）
-    const deptText = deptPath;
-    const deptRules: Array<[RegExp, RegExp[]]> = [
-      [/集团总部职能|集团信息|集团职能|总经办|人力|行政|法务|审计/, [/集团职能/, /综合部/, /企管部/]],
+
+    const deptText = deptPath.trim();
+    const segments = deptText
+      .split('>')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const leafDept = segments[segments.length - 1] ?? deptText;
+
+    // 1. 集团总部职能人员（含集团总经办/财务/人力/研发/信息/法务/发展/质量/环保/审计及直属集团根节点人员）：
+    //    各饲料公司报销「费用产生部门」统一选【综合管理】（兼顾仅保留【集团职能】的集团级档案）
+    const isGroupHqStaff =
+      /集团总部职能|集团总经办|集团财务|集团人力|集团研发|集团信息|集团法务|集团发展|集团质量|集团环保|集团审计|集团职能/.test(
+        deptText
+      );
+    const isGroupRootOnly =
+      segments.length <= 1 && /集团(?:股份)?有限公司$/.test(deptText);
+
+    if (isGroupHqStaff || isGroupRootOnly) {
+      for (const targetRe of [/^综合管理$/, /综合管理/, /^集团职能$/, /集团职能/, /综合部/, /企管部/]) {
+        const hit = projects.find((p) => targetRe.test(p.name));
+        if (hit) return hit;
+      }
+    }
+
+    // 2. 子公司具体科室/车间（按末级部门精准匹配，避免覆盖集团总部职能或线条人员规则）
+    const localDeptRules: Array<[RegExp, RegExp[]]> = [
+      [/预混料车间/, [/预混料车间/, /生产部/]],
+      [/教槽料车间/, [/教槽料车间/, /生产部/]],
+      [/水产车间/, [/水产车间/, /生产部/]],
+      [/猪实验场/, [/猪实验场/]],
+      [/禽实验场/, [/禽实验场/]],
+      [/装卸/, [/装卸/]],
+      [/化验|检测|品控/, [/化验中心/]],
+      [/水产销售/, [/水产销售部/]],
+      [/畜禽销售/, [/畜禽销售部/]],
+      [/^财务部$|财务科|厂财务/, [/财务部/]],
+      [/^研发部$/, [/研发部/]],
+      [/^采购部$|采购科/, [/采购部/]],
+      [/^企管部$|企管科/, [/企管部/]],
+      [/^综合部$/, [/综合部/]],
+      [/^生产部$|生产车间|制造|车间/, [/生产部/]],
+      [/^养殖部门$|养殖场/, [/养殖部门/]],
+    ];
+    for (const [srcRe, targetRes] of localDeptRules) {
+      if (srcRe.test(leafDept)) {
+        for (const targetRe of targetRes) {
+          const hit = projects.find((p) => targetRe.test(p.name));
+          if (hit) return hit;
+        }
+      }
+    }
+
+    // 3. 集团各线条 / 事业线人员（饲料事业线/养殖事业线/食品事业线/生物事业线、各事业部/大区/线条职能/运营）：
+    //    各饲料公司报销「费用产生部门」统一选【运营】
+    const isBusinessLineStaff =
+      /事业线|线条|饲料营销|饲料内务|养殖总部职能|食品总部职能|事业部|大区|职能中心|运营/.test(
+        deptText
+      );
+    if (isBusinessLineStaff) {
+      for (const targetRe of [/^运营$/, /运营/, /^综合管理$/, /综合管理/, /^集团职能$/, /集团职能/]) {
+        const hit = projects.find((p) => targetRe.test(p.name));
+        if (hit) return hit;
+      }
+    }
+
+    // 4. 其余通用兜底（保留精确子串匹配，未命中时优先【综合管理】/【集团职能】）
+    const fallbackRules: Array<[RegExp, RegExp[]]> = [
+      [/总经办|人力|行政|法务|审计/, [/^综合管理$/, /综合管理/, /集团职能/, /综合部/, /企管部/]],
       [/财务/, [/财务部/]],
       [/研发|技术/, [/研发部/]],
       [/采购/, [/采购部/]],
-      [/化验|检测|品控/, [/化验中心/]],
-      [/水产销售/, [/水产销售部/]],
       [/销售|市场|业务/, [/畜禽销售部/, /销售/]],
       [/企管/, [/企管部/]],
-      [/综合/, [/综合部/]],
-      [/生产|制造|车间/, [/生产部/]],
+      [/综合/, [/综合管理/, /综合部/]],
+      [/生产/, [/生产部/]],
       [/养殖/, [/养殖部门/]],
     ];
-    for (const [srcRe, targetRes] of deptRules) {
+    for (const [srcRe, targetRes] of fallbackRules) {
       if (srcRe.test(deptText)) {
         for (const targetRe of targetRes) {
           const hit = projects.find((p) => targetRe.test(p.name));
@@ -1988,9 +2060,11 @@ function pickBestArchiveProject(params: {
         }
       }
     }
+
     return (
       projects.find((p) => p.name && deptText.includes(p.name)) ??
-      projects.find((p) => /集团职能|综合部|企管部/.test(p.name)) ??
+      projects.find((p) => /^综合管理$/.test(p.name)) ??
+      projects.find((p) => /综合管理|集团职能|运营|综合部|企管部/.test(p.name)) ??
       projects[0] ??
       null
     );

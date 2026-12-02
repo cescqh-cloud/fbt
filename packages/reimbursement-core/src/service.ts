@@ -398,9 +398,10 @@ export class ReimbursementService {
               archiveName: '模拟费用承担部门',
               required: true,
               recommendedProjectId: 'MOCK-DEPT-HQ',
-              recommendedProjectName: '集团职能',
+              recommendedProjectName: '综合管理',
               options: [
-                { id: 'MOCK-DEPT-HQ', name: '集团职能' },
+                { id: 'MOCK-DEPT-HQ', name: '综合管理' },
+                { id: 'MOCK-DEPT-OPS', name: '运营' },
                 { id: 'MOCK-DEPT-FIN', name: '财务部' },
               ],
             },
