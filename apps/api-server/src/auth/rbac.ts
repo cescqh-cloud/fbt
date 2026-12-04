@@ -78,7 +78,12 @@ export function isAuthExemptApiPath(method: string, path: string): boolean {
   ) {
     return true;
   }
-  if (m === 'GET' && path.startsWith('/api/public/temp-files/')) return true;
+  if (
+    (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') &&
+    path.startsWith('/api/public/temp-files/')
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -91,7 +96,11 @@ const REGISTERED_API_PATTERNS: Array<{ method: string; pattern: RegExp }> = [
   { method: 'POST', pattern: /^\/api\/auth\/dingtalk\/login$/ },
   { method: 'POST', pattern: /^\/api\/auth\/dingtalk\/bind-phone$/ },
   { method: 'GET', pattern: /^\/api\/public\/temp-files\/[0-9a-f]{64}$/ },
+  { method: 'HEAD', pattern: /^\/api\/public\/temp-files\/[0-9a-f]{64}$/ },
+  { method: 'OPTIONS', pattern: /^\/api\/public\/temp-files\/[0-9a-f]{64}$/ },
   { method: 'GET', pattern: /^\/api\/public\/temp-files\/[0-9a-f]{64}\/[^/]+$/ },
+  { method: 'HEAD', pattern: /^\/api\/public\/temp-files\/[0-9a-f]{64}\/[^/]+$/ },
+  { method: 'OPTIONS', pattern: /^\/api\/public\/temp-files\/[0-9a-f]{64}\/[^/]+$/ },
   { method: 'GET', pattern: /^\/api\/settings$/ },
   { method: 'GET', pattern: /^\/api\/settings\/llm$/ },
   { method: 'PUT', pattern: /^\/api\/settings\/llm$/ },

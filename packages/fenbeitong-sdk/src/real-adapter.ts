@@ -1416,35 +1416,48 @@ export class RealFenbeitongAdapter implements FenbeitongAdapter {
     input: AttachmentInput,
     operationKey: string
   ): Promise<AttachmentRef> {
-    // 依据官方文档 id=525：优先使用 source_type=1 (公网一次性签名 URL)；
-    // 未配置公网 URL 时尝试 source_type=2 (Base64)，若遇分贝通网关 413 体积限制且处于安全待报销模式，
-    // 则记录清晰降级原因并放行创建「待报销」费用单（绝不篡改压缩原 PDF 破坏税务电子签章）。
+    // 依据官方文档 id=525：
+    // - 当公网链接为 HTTPS 时，优先 source_type=1 (持久化公网 URL)；
+    // - 当公网链接为明文 HTTP 且原件体积 ≤ 阈值（默认 350KB，可配 FENBEITONG_BASE64_PREFERRED_MAX_BYTES）时，
+    //   优先尝试 source_type=2 (Base64 直传)，让分贝通直接落盘其自有 HTTPS 云盘，避免 HTTPS 页面 Mixed Content 拦截；
+    //   若遇 413 体积限制或直传失败，自动无缝回退 source_type=1 (持久化公网 URL) 重试；
+    // - 未配置公网 URL 时尝试 source_type=2 (Base64)，遇 413 且处于安全待报销模式时优雅降级。
     this.assertCanCall('uploadAttachment', true);
 
-    const attachmentPayload: Record<string, unknown> = input.publicUrl
-      ? {
-          source_type: 1,
-          image_url: input.publicUrl,
-          data: '',
-          file_name: input.fileName,
-          operator_id_info: { id: ctx.employeeId, id_type: 1 },
-          attachment_id: operationKey,
-          import_to_wallet: 0,
-          business_type: 1,
-          check_mode: 1,
-        }
-      : {
-          source_type: 2,
-          data: input.content.toString('base64'),
-          file_name: input.fileName,
-          operator_id_info: { id: ctx.employeeId, id_type: 1 },
-          attachment_id: operationKey,
-          import_to_wallet: 0,
-          business_type: 1,
-          check_mode: 1,
-        };
+    const buildUrlPayload = (): Record<string, unknown> => ({
+      source_type: 1,
+      image_url: input.publicUrl,
+      data: '',
+      file_name: input.fileName,
+      operator_id_info: { id: ctx.employeeId, id_type: 1 },
+      attachment_id: operationKey,
+      import_to_wallet: 0,
+      business_type: 1,
+      check_mode: 1,
+    });
+    const buildBase64Payload = (): Record<string, unknown> => ({
+      source_type: 2,
+      data: input.content.toString('base64'),
+      file_name: input.fileName,
+      operator_id_info: { id: ctx.employeeId, id_type: 1 },
+      attachment_id: operationKey,
+      import_to_wallet: 0,
+      business_type: 1,
+      check_mode: 1,
+    });
 
-    let res: FenbeitongEnvelope<{
+    const base64MaxRaw = Number(
+      process.env.FENBEITONG_BASE64_PREFERRED_MAX_BYTES ?? String(350 * 1024)
+    );
+    const base64PreferredMaxBytes =
+      Number.isFinite(base64MaxRaw) && base64MaxRaw >= 0 ? base64MaxRaw : 350 * 1024;
+    const isPlainHttpPublicUrl = Boolean(input.publicUrl && /^http:\/\//i.test(input.publicUrl));
+    const preferBase64WithUrlFallback =
+      isPlainHttpPublicUrl &&
+      base64PreferredMaxBytes > 0 &&
+      input.content.length <= base64PreferredMaxBytes;
+
+    type OcrSyncData = {
       success_list?: Array<{
         attachment_id?: string;
         fb_inv_id?: string;
@@ -1463,46 +1476,66 @@ export class RealFenbeitongAdapter implements FenbeitongAdapter {
         reason?: string;
         msg?: string;
       }>;
-    }>;
+    };
 
-    try {
-      res = await this.postOpenApi(
+    const callOcrSync = (attachmentPayload: Record<string, unknown>) =>
+      this.postOpenApi<OcrSyncData>(
         'uploadAttachment',
         '/openapi/reimbursement/invoice/v1/ocr_sync',
         { attachments: [attachmentPayload] },
         true
       );
-    } catch (err) {
-      const expenseOnly = this.config.expenseOnlyMode !== false;
-      const errMsg = err instanceof Error ? err.message : String(err);
-      const isPayloadTooLarge =
-        err instanceof AppError &&
-        (String(err.details?.code ?? '') === '413' ||
-          /413|Request Entity Too Large/i.test(errMsg));
 
-      if (!input.publicUrl && isPayloadTooLarge && expenseOnly) {
-        return {
-          externalAttachmentId: `LOCAL_ONLY_413:${input.fileId}`,
-          fileId: input.fileId,
-          isMock: false,
-          importedToWallet: false,
-          skippedReason:
-            '分贝通网关对 Base64 发票原件返回 413 Request Entity Too Large（当前本地未配置 PUBLIC_FILE_BASE_URL 公网临时文件域名）。为保护数电发票原始税务签章，已跳过自动入票夹并继续创建「待报销」费用单；请在分贝通补附原 PDF，或在部署时配置 PUBLIC_FILE_BASE_URL 启用 source_type=1 自动入票夹。',
-        };
+    let res: FenbeitongEnvelope<OcrSyncData> | null = null;
+
+    if (preferBase64WithUrlFallback) {
+      try {
+        const b64Res = await callOcrSync(buildBase64Payload());
+        if (b64Res.data?.success_list?.[0]) {
+          res = b64Res;
+        }
+      } catch {
+        // Base64 直传遇网关 413 或格式限制时，自动静默回退 source_type=1 持久化公网 URL
       }
-      if (err instanceof AppError && String(err.details?.code ?? '') === '500') {
-        throw new AppError(
-          'DEFINITE_WRITE_FAILURE',
-          `${err.message}（提示：若分贝通 ocr_sync 自动导入接口暂时异常，可先在手机分贝通 App「我的票夹」中导入该发票，再点击「安全重试」，系统将通过已开通的 available_list 接口自动关联你的票夹发票并建好待报销费用单！）`,
-          { details: err.details, cause: err }
-        );
-      }
-      throw err;
     }
 
-    const first = res.data?.success_list?.[0];
+    if (!res) {
+      const fallbackPayload = input.publicUrl ? buildUrlPayload() : buildBase64Payload();
+      try {
+        res = await callOcrSync(fallbackPayload);
+      } catch (err) {
+        const expenseOnly = this.config.expenseOnlyMode !== false;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const isPayloadTooLarge =
+          err instanceof AppError &&
+          (String(err.details?.code ?? '') === '413' ||
+            /413|Request Entity Too Large/i.test(errMsg));
+
+        if (!input.publicUrl && isPayloadTooLarge && expenseOnly) {
+          return {
+            externalAttachmentId: `LOCAL_ONLY_413:${input.fileId}`,
+            fileId: input.fileId,
+            isMock: false,
+            importedToWallet: false,
+            skippedReason:
+              '分贝通网关对 Base64 发票原件返回 413 Request Entity Too Large（当前本地未配置 PUBLIC_FILE_BASE_URL 公网临时文件域名）。为保护数电发票原始税务签章，已跳过自动入票夹并继续创建「待报销」费用单；请在分贝通补附原 PDF，或在部署时配置 PUBLIC_FILE_BASE_URL 启用 source_type=1 自动入票夹。',
+          };
+        }
+        if (err instanceof AppError && String(err.details?.code ?? '') === '500') {
+          throw new AppError(
+            'DEFINITE_WRITE_FAILURE',
+            `${err.message}（提示：若分贝通 ocr_sync 自动导入接口暂时异常，可先在手机分贝通 App「我的票夹」中导入该发票，再点击「安全重试」，系统将通过已开通的 available_list 接口自动关联你的票夹发票并建好待报销费用单！）`,
+            { details: err.details, cause: err }
+          );
+        }
+        throw err;
+      }
+    }
+
+    const finalRes = res;
+    const first = finalRes.data?.success_list?.[0];
     if (!first) {
-      const fail = res.data?.failure_list?.[0];
+      const fail = finalRes.data?.failure_list?.[0];
       throw new AppError(
         'DEFINITE_WRITE_FAILURE',
         `分贝通发票同步 OCR/导入票夹失败：${fail?.reason || fail?.error_msg || fail?.msg || '未返回成功发票记录（请确认操作人已绑定 third_id 且发票原件合规）'}`

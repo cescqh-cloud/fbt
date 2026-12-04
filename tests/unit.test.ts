@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { pickBestArchiveProject } from '@ai-reimbursement/fenbeitong-sdk';
+import { pickBestArchiveProject, RealFenbeitongAdapter } from '@ai-reimbursement/fenbeitong-sdk';
 import {
   addMoney,
   compareMoney,
@@ -407,5 +407,91 @@ describe('共享基础工具与安全校验（单元测试）', () => {
     expect(railParsed?.totalAmount).toBe('144.50');
     expect(railParsed?.goodsName).toContain('甲城北→乙城东');
     expect(railParsed?.goodsName).toContain('D3967');
+  });
+
+  it('明文 HTTP 公网地址下中小体积发票优先 source_type=2 Base64 直传落分贝通云盘，遇 413 自动回退 source_type=1', async () => {
+    const origFetch = globalThis.fetch;
+    const seenSourceTypes: number[] = [];
+    let failBase64With413 = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/openapi/auth/getToken')) {
+        return new Response(
+          JSON.stringify({ code: 0, data: { access_token: 'TOK-B64', expires_in: 7200 } }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/openapi/reimbursement/invoice/v1/ocr_sync')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          attachments?: Array<{ source_type?: number }>;
+        };
+        const st = Number(body.attachments?.[0]?.source_type ?? 0);
+        seenSourceTypes.push(st);
+        if (st === 2 && failBase64With413) {
+          return new Response(
+            JSON.stringify({ code: 413, msg: 'Request Entity Too Large' }),
+            { status: 413 }
+          );
+        }
+        return new Response(
+          JSON.stringify({ code: 0, data: { success_list: [{ fb_inv_id: `FID-ST-${st}` }] } }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const adapter = new RealFenbeitongAdapter({
+        environment: 'sandbox',
+        baseUrl: 'https://openapi.example.com',
+        appId: 'app-1',
+        appSecretOrKey: 'key-1',
+        enableProductionWrites: true,
+        expenseOnlyMode: true,
+      });
+      const ctx = {
+        tenantId: 'TENANT-TEST',
+        employeeId: 'EMP-1',
+        organizationId: 'ORG-1',
+        legalEntityId: 'LE-1',
+        environment: 'sandbox' as const,
+      };
+
+      // 场景 1：明文 http:// + 50KB PDF -> 优先 source_type=2 直传成功
+      const ref1 = await adapter.uploadAttachment(
+        ctx,
+        {
+          fileId: 'FIL-1',
+          fileName: 'telecom.pdf',
+          mimeType: 'application/pdf',
+          content: Buffer.alloc(50 * 1024, 0x25),
+          publicUrl: 'http://example.invalid:5001/api/public/temp-files/abc/invoice.pdf',
+        },
+        'op:test:1'
+      );
+      expect(ref1.externalAttachmentId).toBe('FID-ST-2');
+      expect(seenSourceTypes).toEqual([2]);
+
+      // 场景 2：source_type=2 返回 413 -> 自动无缝回退 source_type=1 成功
+      seenSourceTypes.length = 0;
+      failBase64With413 = true;
+      const ref2 = await adapter.uploadAttachment(
+        ctx,
+        {
+          fileId: 'FIL-2',
+          fileName: 'telecom2.pdf',
+          mimeType: 'application/pdf',
+          content: Buffer.alloc(50 * 1024, 0x25),
+          publicUrl: 'http://example.invalid:5001/api/public/temp-files/def/invoice.pdf',
+        },
+        'op:test:2'
+      );
+      expect(ref2.externalAttachmentId).toBe('FID-ST-1');
+      expect(seenSourceTypes).toEqual([2, 1]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

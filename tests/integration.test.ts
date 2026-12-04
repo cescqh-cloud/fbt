@@ -1312,7 +1312,19 @@ describe('集团 AI 智能报销助手 M0 + M1 全链路集成测试 (T01 - T16)
         const dl = await runtime.app.inject({ method: 'GET', url: tempPath });
         expect(dl.statusCode).toBe(200);
         expect(dl.headers['content-type']).toContain('application/pdf');
+        expect(dl.headers['access-control-allow-origin']).toBe('*');
+        expect(dl.headers['cross-origin-resource-policy']).toBe('cross-origin');
       }
+      const dlHead = await runtime.app.inject({ method: 'HEAD', url: tempPath });
+      expect(dlHead.statusCode).toBe(200);
+      expect(dlHead.headers['access-control-allow-origin']).toBe('*');
+      const dlOpt = await runtime.app.inject({
+        method: 'OPTIONS',
+        url: tempPath,
+        headers: { origin: 'https://webapp.fenbeitong.com' },
+      });
+      expect(dlOpt.statusCode).toBe(204);
+      expect(dlOpt.headers['access-control-allow-origin']).toBe('*');
       const dlInvalid = await runtime.app.inject({
         method: 'GET',
         url: `/api/public/temp-files/${'0'.repeat(64)}/invoice.pdf`,

@@ -399,6 +399,23 @@ export async function createApp(
     genReqId: () => `REQ-${randomUUID().slice(0, 10)}`,
   });
 
+  // 对公网原件预览路由提前处理 OPTIONS 预检，避免被全局 @fastify/cors 抢先拒成 400
+  app.addHook('onRequest', async (req, reply) => {
+    const pathname = req.url.split('?')[0] ?? req.url;
+    if (req.method === 'OPTIONS' && pathname.startsWith('/api/public/temp-files/')) {
+      reply.header('Access-Control-Allow-Origin', '*');
+      reply.header('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      reply.header('Access-Control-Allow-Headers', 'Range, Content-Type, Accept');
+      reply.header(
+        'Access-Control-Expose-Headers',
+        'Content-Length, Content-Range, Content-Disposition, Accept-Ranges'
+      );
+      reply.header('Cross-Origin-Resource-Policy', 'cross-origin');
+      reply.header('Access-Control-Max-Age', '86400');
+      return reply.status(204).send();
+    }
+  });
+
   await app.register(cors, {
     origin: [
       /^http:\/\/127\.0\.0\.1:\d+$/,
@@ -1460,24 +1477,49 @@ export async function createApp(
     return service.deleteExternalExpensesForTask(actor, id);
   });
 
-  // 一次性短时签名原件下载路由（仅在配置 PUBLIC_FILE_BASE_URL 后由分贝通 ocr_sync source_type=1 拉取，短 TTL、有限次数即销毁、不可目录枚举）
+  // 持久化公网原件访问路由（供分贝通 ocr_sync 异步归档及财务审批人在分贝通内跨域预览 PDF/图片）
+  const applyPublicFileCorsHeaders = (reply: {
+    header: (k: string, v: string) => unknown;
+    removeHeader?: (k: string) => unknown;
+  }) => {
+    reply.removeHeader?.('access-control-allow-credentials');
+    reply.header('Access-Control-Allow-Origin', '*');
+    reply.header('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    reply.header('Access-Control-Allow-Headers', 'Range, Content-Type, Accept');
+    reply.header(
+      'Access-Control-Expose-Headers',
+      'Content-Length, Content-Range, Content-Disposition, Accept-Ranges'
+    );
+    reply.header('Cross-Origin-Resource-Policy', 'cross-origin');
+    reply.header('Accept-Ranges', 'bytes');
+  };
+
   const handleTempFileDownload = async (
     req: FastifyRequest,
-    reply: { header: (k: string, v: string) => unknown; send: (b: Buffer) => unknown }
+    reply: {
+      header: (k: string, v: string) => unknown;
+      removeHeader?: (k: string) => unknown;
+      send: (b?: Buffer) => unknown;
+    }
   ) => {
     const { token } = req.params as { token: string };
     if (!/^[0-9a-f]{64}$/.test(token)) {
       throw new AppError('NOT_FOUND', '临时签名文件不存在或已过期');
     }
     const file = service.consumeEphemeralFile(token);
+    applyPublicFileCorsHeaders(reply);
     reply.header('Content-Type', file.mimeType);
-    reply.header('Cache-Control', 'private, no-store');
+    reply.header('Content-Length', String(file.buffer.length));
+    reply.header('Cache-Control', 'private, max-age=300');
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Robots-Tag', 'noindex, nofollow');
     reply.header(
       'Content-Disposition',
       `inline; filename="${encodeURIComponent(file.fileName)}"`
     );
+    if (req.method === 'HEAD') {
+      return reply.send();
+    }
     return reply.send(file.buffer);
   };
   app.get('/api/public/temp-files/:token', handleTempFileDownload);
@@ -2442,26 +2484,55 @@ export function createIsolatedPublicFileServer(service: ReimbursementService): F
     }
     return reply.status(404).send({ error: 'NOT_FOUND' });
   });
+  const applyCors = (reply: { header: (k: string, v: string) => unknown }) => {
+    reply.header('Access-Control-Allow-Origin', '*');
+    reply.header('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    reply.header('Access-Control-Allow-Headers', 'Range, Content-Type, Accept');
+    reply.header(
+      'Access-Control-Expose-Headers',
+      'Content-Length, Content-Range, Content-Disposition, Accept-Ranges'
+    );
+    reply.header('Cross-Origin-Resource-Policy', 'cross-origin');
+    reply.header('Accept-Ranges', 'bytes');
+  };
   const handler = async (
     req: FastifyRequest,
-    reply: { header: (k: string, v: string) => unknown; send: (b: Buffer) => unknown }
+    reply: { header: (k: string, v: string) => unknown; send: (b?: Buffer) => unknown }
   ) => {
     const { token } = req.params as { token: string };
     if (!/^[0-9a-f]{64}$/.test(token)) {
       throw new AppError('NOT_FOUND', '临时签名文件不存在或已过期');
     }
     const file = service.consumeEphemeralFile(token);
+    applyCors(reply);
     reply.header('Content-Type', file.mimeType);
-    reply.header('Cache-Control', 'private, no-store');
+    reply.header('Content-Length', String(file.buffer.length));
+    reply.header('Cache-Control', 'private, max-age=300');
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Robots-Tag', 'noindex, nofollow');
     reply.header(
       'Content-Disposition',
       `inline; filename="${encodeURIComponent(file.fileName)}"`
     );
+    if (req.method === 'HEAD') {
+      return reply.send();
+    }
     return reply.send(file.buffer);
   };
+  const optionsHandler = async (
+    _req: FastifyRequest,
+    reply: {
+      header: (k: string, v: string) => unknown;
+      status: (c: number) => { send: () => unknown };
+    }
+  ) => {
+    applyCors(reply);
+    reply.header('Access-Control-Max-Age', '86400');
+    return reply.status(204).send();
+  };
   fileApp.get('/api/public/temp-files/:token', handler);
+  fileApp.options('/api/public/temp-files/:token', optionsHandler);
   fileApp.get('/api/public/temp-files/:token/:fileName', handler);
+  fileApp.options('/api/public/temp-files/:token/:fileName', optionsHandler);
   return fileApp;
 }
