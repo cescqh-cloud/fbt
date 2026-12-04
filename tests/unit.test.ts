@@ -12,12 +12,14 @@ import {
   type ExpenseCategory,
 } from '@ai-reimbursement/shared';
 import {
+  inspectPdfBuffer,
   inspectUploadedFile,
   LocalFileStorage,
 } from '@ai-reimbursement/storage';
 import {
   buildMockSamplePdfBuffer,
   detectPromptInjection,
+  extractEmbeddedXmlInvoiceFromPdf,
   extractTextFromPdfBuffer,
   MOCK_INVOICE_SAMPLES,
   parseStructuredInvoiceText,
@@ -28,6 +30,7 @@ import {
 } from '@ai-reimbursement/expense-classifier';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { deflateSync } from 'node:zlib';
 import { join } from 'node:path';
 
 describe('共享基础工具与安全校验（单元测试）', () => {
@@ -339,5 +342,70 @@ describe('共享基础工具与安全校验（单元测试）', () => {
     });
     expect(groupProfile?.businessLine).toBe('集团');
     expect(groupProfile?.preferredSector).toBe('集团');
+  });
+
+  it('PDF 1.6 对象流（/ObjStm）合规校验放行与防隐藏脚本 + 铁路电子客票内嵌 XBRL XML 精准解析', () => {
+    // 1. 合法 PDF 1.6（/Type /Page 被压缩在 /ObjStm 流中，明文中无 /Type /Page）
+    const objStmPayload = deflateSync(
+      Buffer.from('2 0 3 25 <</Type /Pages /Count 1 /Kids [3 0 R]>> <</Type /Page /Parent 2 0 R>>', 'latin1')
+    );
+    const validObjStmPdf = Buffer.concat([
+      Buffer.from('%PDF-1.6\n1 0 obj\n<</Type /Catalog /Pages 2 0 R>>\nendobj\n4 0 obj\n<</Type /ObjStm /Filter /FlateDecode /N 2>>\nstream\n', 'latin1'),
+      objStmPayload,
+      Buffer.from('\nendstream\nendobj\nstartxref\n100\n%%EOF\n', 'latin1'),
+    ]);
+    const okRes = inspectPdfBuffer(validObjStmPdf);
+    expect(okRes.valid).toBe(true);
+    expect(okRes.pageCount).toBe(1);
+
+    // 2. 恶意脚本隐藏在 /ObjStm 压缩流中仍须安全拦截
+    const maliciousPayload = deflateSync(
+      Buffer.from('<</Type /Page /AA <</O <</S /JavaScript /JS (alert(1))>>>>>>', 'latin1')
+    );
+    const maliciousObjStmPdf = Buffer.concat([
+      Buffer.from('%PDF-1.6\n1 0 obj\n<</Type /Catalog>>\nendobj\n2 0 obj\n<</Type /ObjStm /Filter /FlateDecode>>\nstream\n', 'latin1'),
+      maliciousPayload,
+      Buffer.from('\nendstream\nendobj\n%%EOF\n', 'latin1'),
+    ]);
+    const badRes = inspectPdfBuffer(maliciousObjStmPdf);
+    expect(badRes.valid).toBe(false);
+    expect(badRes.errorMessage).toContain('JavaScript');
+
+    // 3. 12306 铁路电子客票内嵌 XBRL XML（FlateDecode 压缩）精准解析
+    const sampleRailXml =
+      '<?xml version="1.0" encoding="UTF-8"?>' +
+      '<xbrl xmlns:rai="http://xbrl.mof.gov.cn/taxonomy/2021-11-30/rai">' +
+      '<rai:TypeOfVoucher>电子发票（铁路电子客票）</rai:TypeOfVoucher>' +
+      '<rai:ElectronicInvoiceRailwayETicketNumber>26999136152000608888</rai:ElectronicInvoiceRailwayETicketNumber>' +
+      '<rai:DateOfIssue>2026-12-03</rai:DateOfIssue>' +
+      '<rai:DepartureStation>甲城北</rai:DepartureStation>' +
+      '<rai:DestinationStation>乙城东</rai:DestinationStation>' +
+      '<rai:TrainNumber>D3967</rai:TrainNumber>' +
+      '<rai:TravelDate>2026-11-07</rai:TravelDate>' +
+      '<rai:SeatLevel>二等座</rai:SeatLevel>' +
+      '<rai:Fare unitRef="CNY">144.50</rai:Fare>' +
+      '<rai:TotalAmountExcludingTax unitRef="CNY">132.57</rai:TotalAmountExcludingTax>' +
+      '<rai:TaxAmount unitRef="CNY">11.93</rai:TaxAmount>' +
+      '<rai:NameOfPurchaser>示例饲料有限公司</rai:NameOfPurchaser>' +
+      '<rai:UnifiedSocialCreditCodeOfPurchaser>91450000000000000A</rai:UnifiedSocialCreditCodeOfPurchaser>' +
+      '</xbrl>';
+    const railPdf = Buffer.concat([
+      Buffer.from('%PDF-1.7\n1 0 obj\n<</Type /Catalog /Pages 2 0 R>>\nendobj\n42 0 obj\n<</Filter /FlateDecode /Type /EmbeddedFile>>\nstream\n', 'latin1'),
+      deflateSync(Buffer.from(sampleRailXml, 'utf8')),
+      Buffer.from('\nendstream\nendobj\n%%EOF\n', 'latin1'),
+    ]);
+    const railParsed = extractEmbeddedXmlInvoiceFromPdf(railPdf);
+    expect(railParsed).not.toBeNull();
+    expect(railParsed?.invoiceType).toBe('电子发票（铁路电子客票）');
+    expect(railParsed?.invoiceNumber).toBe('26999136152000608888');
+    expect(railParsed?.invoiceDate).toBe('2026-12-03');
+    expect(railParsed?.buyerName).toBe('示例饲料有限公司');
+    expect(railParsed?.buyerTaxNumber).toBe('91450000000000000A');
+    expect(railParsed?.sellerName).toBe('中国国家铁路集团有限公司');
+    expect(railParsed?.amount).toBe('132.57');
+    expect(railParsed?.taxAmount).toBe('11.93');
+    expect(railParsed?.totalAmount).toBe('144.50');
+    expect(railParsed?.goodsName).toContain('甲城北→乙城东');
+    expect(railParsed?.goodsName).toContain('D3967');
   });
 });

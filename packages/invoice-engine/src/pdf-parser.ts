@@ -1,3 +1,6 @@
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { inflateSync } from 'node:zlib';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import {
@@ -6,6 +9,15 @@ import {
   type FieldEvidence,
   type Money,
 } from '@ai-reimbursement/shared';
+
+const nodeRequire = createRequire(import.meta.url);
+let cachedCMapUrl: string | undefined;
+try {
+  const pkgPath = nodeRequire.resolve('pdfjs-dist/package.json');
+  cachedCMapUrl = `${pathToFileURL(join(dirname(pkgPath), 'cmaps')).href.replace(/\/?$/, '/')}`;
+} catch {
+  cachedCMapUrl = undefined;
+}
 
 export interface PdfTextToken {
   text: string;
@@ -64,12 +76,14 @@ export async function extractPdfTokensWithPdfJs(
   buffer: Buffer
 ): Promise<PdfTextToken[]> {
   try {
-    const data = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    // 拷贝独立 Uint8Array，避免 pdfjs 内部 worker detach 调用方的原 Buffer
+    const data = new Uint8Array(buffer);
     const loadingTask = pdfjsLib.getDocument({
       data,
       verbosity: 0,
       useSystemFonts: true,
       disableFontFace: true,
+      ...(cachedCMapUrl ? { cMapUrl: cachedCMapUrl, cMapPacked: true } : {}),
     });
     const doc = await loadingTask.promise;
     const tokens: PdfTextToken[] = [];
@@ -280,7 +294,7 @@ export function parseChineseInvoiceFromPdfTokens(
       taxAmount = nums[1]!;
     } else if (nums.length === 1) {
       amount = nums[0]!;
-      if (/\*{2,}|免税/.test(sumLine.text)) {
+      if (/(?:^|\s)\*(?:\s|$)|\*{2,}|免税/.test(sumLine.text)) {
         taxAmount = '0.00';
       }
     }
@@ -478,4 +492,245 @@ export function parseStructuredInvoiceText(
     fieldEvidence: evidence,
     rawExtractedText: text,
   };
+}
+
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .trim();
+}
+
+function matchXmlTag(xml: string, localNames: string[]): string | null {
+  for (const name of localNames) {
+    const re = new RegExp(
+      `<(?:[a-zA-Z0-9_-]+:)?${name}(?:\\s[^>]*)?>([^<]+)</(?:[a-zA-Z0-9_-]+:)?${name}>`,
+      'i'
+    );
+    const m = xml.match(re);
+    if (m?.[1]) {
+      const val = decodeXmlEntities(m[1]);
+      if (val) return val;
+    }
+  }
+  return null;
+}
+
+/**
+ * 解析嵌入在数电 PDF 中的财政部标准 XBRL/XML 电子凭证（例如：
+ * - 12306 铁路电子客票 `rai:`，其 PDF 版面字体未含 ToUnicode 映射，但内嵌官方完整 XBRL XML；
+ * - 航空运输电子客票行程单 `air:`）。
+ */
+export function parseEmbeddedInvoiceXml(xml: string): ParsedInvoiceFields | null {
+  if (!xml || (!xml.includes('<xbrl') && !xml.includes('<?xml'))) return null;
+
+  const isRailway =
+    /xmlns:rai\s*=|<rai:|铁路电子客票/.test(xml);
+  const isAir =
+    !isRailway && /xmlns:air\s*=|<air:|航空运输电子客票行程单/.test(xml);
+
+  if (!isRailway && !isAir) return null;
+
+  const evidence: Record<string, FieldEvidence> = {};
+  const record = (field: string, value: string | null, raw?: string | null) => {
+    if (value !== null) {
+      evidence[field] = {
+        source: 'embedded_xbrl_xml',
+        confidence: 1,
+        rawValue: raw ?? value,
+      };
+    }
+    return value;
+  };
+
+  if (isRailway) {
+    const invoiceType = record(
+      'invoiceType',
+      matchXmlTag(xml, ['TypeOfVoucher']) ?? '电子发票（铁路电子客票）'
+    );
+    const invoiceNumber = record(
+      'invoiceNumber',
+      matchXmlTag(xml, ['ElectronicInvoiceRailwayETicketNumber', 'InvoiceNumber'])
+    );
+    const rawDate = matchXmlTag(xml, ['DateOfIssue', 'TravelDate']);
+    const invoiceDate = record('invoiceDate', parseDateField(rawDate), rawDate);
+    const buyerName = record(
+      'buyerName',
+      matchXmlTag(xml, ['NameOfPurchaser', 'BuyerName'])
+    );
+    const buyerTaxNumber = record(
+      'buyerTaxNumber',
+      matchXmlTag(xml, ['UnifiedSocialCreditCodeOfPurchaser', 'BuyerTaxNumber'])
+    );
+    const sellerName = record(
+      'sellerName',
+      matchXmlTag(xml, ['IssueParty', 'NameOfSeller']) ?? '中国国家铁路集团有限公司'
+    );
+    const sellerTaxNumber = record(
+      'sellerTaxNumber',
+      matchXmlTag(xml, ['IssuePartyCode', 'UnifiedSocialCreditCodeOfSeller'])
+    );
+
+    const rawFare = matchXmlTag(xml, [
+      'Fare',
+      'AmountRefunded',
+      'FareOfOriginalRailwayTicket',
+    ]);
+    const rawExTax = matchXmlTag(xml, ['TotalAmountExcludingTax']);
+    const rawTax = matchXmlTag(xml, ['TaxAmount']);
+
+    const totalAmount = record('totalAmount', parseMoneyField(rawFare), rawFare);
+    const amount = record(
+      'amount',
+      parseMoneyField(rawExTax) ?? totalAmount,
+      rawExTax ?? rawFare
+    );
+    const taxAmount = record(
+      'taxAmount',
+      parseMoneyField(rawTax) ?? (totalAmount && amount === totalAmount ? '0.00' : null),
+      rawTax
+    );
+
+    const dep = matchXmlTag(xml, ['DepartureStation']);
+    const dst = matchXmlTag(xml, ['DestinationStation']);
+    const trainNo = matchXmlTag(xml, ['TrainNumber']);
+    const travelDate = matchXmlTag(xml, ['TravelDate']);
+    const seatLevel = matchXmlTag(xml, ['SeatLevel']);
+    const bizType = matchXmlTag(xml, ['TypeOfBusiness']);
+    const route = dep && dst ? `${dep}→${dst}` : dep || dst || '';
+    const detailParts = [route, trainNo, seatLevel, travelDate].filter(Boolean);
+    const bizLabel = bizType && bizType !== '售' ? `铁路客票（${bizType}）` : '铁路电子客票';
+    const goodsName = record(
+      'goodsName',
+      detailParts.length > 0
+        ? `*铁路客运服务*${bizLabel} ${detailParts.join(' ')}`
+        : `*铁路客运服务*${bizLabel}`
+    );
+
+    if (!invoiceNumber && !totalAmount) return null;
+    return {
+      invoiceType,
+      invoiceNumber,
+      invoiceCode: null,
+      invoiceDate,
+      buyerName,
+      buyerTaxNumber,
+      sellerName,
+      sellerTaxNumber,
+      goodsName,
+      amount,
+      taxAmount,
+      totalAmount,
+      currency: 'CNY',
+      fieldEvidence: evidence,
+      rawExtractedText: xml,
+    };
+  }
+
+  // 航空运输电子客票行程单（air: XBRL）
+  const invoiceType = record(
+    'invoiceType',
+    matchXmlTag(xml, ['TypeOfVoucher']) ?? '电子发票（航空运输电子客票行程单）'
+  );
+  const invoiceNumber = record(
+    'invoiceNumber',
+    matchXmlTag(xml, [
+      'ElectronicInvoiceAirTicketNumber',
+      'ElectronicTicketNumber',
+      'InvoiceNumber',
+    ])
+  );
+  const rawDate = matchXmlTag(xml, ['DateOfIssue', 'FlightDate']);
+  const invoiceDate = record('invoiceDate', parseDateField(rawDate), rawDate);
+  const buyerName = record('buyerName', matchXmlTag(xml, ['NameOfPurchaser']));
+  const buyerTaxNumber = record(
+    'buyerTaxNumber',
+    matchXmlTag(xml, ['UnifiedSocialCreditCodeOfPurchaser'])
+  );
+  const sellerName = record(
+    'sellerName',
+    matchXmlTag(xml, ['IssueParty', 'Carrier', 'NameOfSeller'])
+  );
+  const sellerTaxNumber = record(
+    'sellerTaxNumber',
+    matchXmlTag(xml, ['IssuePartyCode', 'UnifiedSocialCreditCodeOfSeller'])
+  );
+  const rawTotal = matchXmlTag(xml, ['Total', 'TotalAmount', 'Fare']);
+  const rawExTax = matchXmlTag(xml, ['TotalAmountExcludingTax', 'Fare']);
+  const rawTax = matchXmlTag(xml, ['TaxAmount', 'ValueAddedTaxAmount']);
+  const totalAmount = record('totalAmount', parseMoneyField(rawTotal), rawTotal);
+  const amount = record('amount', parseMoneyField(rawExTax) ?? totalAmount, rawExTax);
+  const taxAmount = record('taxAmount', parseMoneyField(rawTax), rawTax);
+
+  const dep = matchXmlTag(xml, ['DepartureStation', 'OriginAirport']);
+  const dst = matchXmlTag(xml, ['DestinationStation', 'DestinationAirport']);
+  const flightNo = matchXmlTag(xml, ['FlightNumber']);
+  const route = dep && dst ? `${dep}→${dst}` : '';
+  const detailParts = [route, flightNo].filter(Boolean);
+  const goodsName = record(
+    'goodsName',
+    detailParts.length > 0
+      ? `*航空客运服务*机票 ${detailParts.join(' ')}`
+      : '*航空客运服务*航空电子客票行程单'
+  );
+
+  if (!invoiceNumber && !totalAmount) return null;
+  return {
+    invoiceType,
+    invoiceNumber,
+    invoiceCode: null,
+    invoiceDate,
+    buyerName,
+    buyerTaxNumber,
+    sellerName,
+    sellerTaxNumber,
+    goodsName,
+    amount,
+    taxAmount,
+    totalAmount,
+    currency: 'CNY',
+    fieldEvidence: evidence,
+    rawExtractedText: xml,
+  };
+}
+
+/**
+ * 从 PDF 原件的原始或 FlateDecode 压缩流中提取内嵌财政部 XBRL/XML 电子发票。
+ */
+export function extractEmbeddedXmlInvoiceFromPdf(
+  buffer: Buffer
+): ParsedInvoiceFields | null {
+  const MAX_SINGLE_INFLATED = 2 * 1024 * 1024;
+  const latin = buffer.toString('latin1');
+
+  // 1. 先查未压缩直嵌 XML
+  const directMatch = latin.match(/<\?xml[\s\S]{20,200000}?<\/xbrl>/i);
+  if (directMatch?.[0]) {
+    const directUtf8 = Buffer.from(directMatch[0], 'latin1').toString('utf8');
+    const parsed = parseEmbeddedInvoiceXml(directUtf8);
+    if (parsed) return parsed;
+  }
+
+  // 2. 再解压 FlateDecode 嵌入式文件流（如铁路/航空电子客票 EmbeddedFile）
+  const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+  let match: RegExpExecArray | null;
+  while ((match = streamRegex.exec(latin)) !== null) {
+    const rawStream = match[1];
+    if (!rawStream || rawStream.length > MAX_SINGLE_INFLATED) continue;
+    try {
+      const inflated = inflateSync(Buffer.from(rawStream, 'latin1'), {
+        maxOutputLength: MAX_SINGLE_INFLATED,
+      });
+      if (!inflated.includes('<xbrl') && !inflated.includes('<?xml')) continue;
+      const xml = inflated.toString('utf8');
+      const parsed = parseEmbeddedInvoiceXml(xml);
+      if (parsed) return parsed;
+    } catch {
+      // 非 FlateDecode 流，跳过
+    }
+  }
+  return null;
 }

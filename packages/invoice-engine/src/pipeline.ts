@@ -12,6 +12,7 @@ import {
   MOCK_INVOICE_SAMPLES,
 } from './mock-samples.js';
 import {
+  extractEmbeddedXmlInvoiceFromPdf,
   extractPdfTokensWithPdfJs,
   extractTextFromPdfBuffer,
   parseChineseInvoiceFromPdfTokens,
@@ -313,10 +314,16 @@ export class InvoiceRecognitionPipeline {
       }
     }
 
-    // 2. 结构化 PDF 文本层解析（优先 Mozilla pdfjs-dist 精准坐标解析真实中国数电发票，兜底轻量文本流）
+    // 2. 结构化 PDF 文本层与内嵌 XBRL XML 解析（优先 pdfjs-dist 精准坐标解析 + 铁路/航空内嵌财政部 XBRL，兜底轻量文本流）
     if (input.file.detectedMimeType === 'application/pdf') {
       const pdfTokens = await extractPdfTokensWithPdfJs(input.buffer);
       let parsed = parseChineseInvoiceFromPdfTokens(pdfTokens);
+      if (!parsed || !parsed.invoiceNumber || !parsed.totalAmount) {
+        const xmlParsed = extractEmbeddedXmlInvoiceFromPdf(input.buffer);
+        if (xmlParsed) {
+          parsed = xmlParsed;
+        }
+      }
       if (!parsed) {
         const extractedText = extractTextFromPdfBuffer(input.buffer);
         parsed = parseStructuredInvoiceText(extractedText);

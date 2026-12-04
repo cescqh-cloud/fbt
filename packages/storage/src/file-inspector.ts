@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
+import { inflateSync } from 'node:zlib';
 import {
   ALLOWED_UPLOAD_MIME_TYPES,
   DEFERRED_INVOICE_EXTENSIONS,
@@ -72,6 +73,42 @@ export function detectMimeFromBuffer(buf: Buffer): string {
   return 'application/octet-stream';
 }
 
+/**
+ * 安全解压 PDF 中的压缩对象流（/ObjStm 等 FlateDecode 流），
+ * 用于兼容 PDF 1.5+（如运营商话费/数电电子发票）将 /Type /Page 字典压缩在对象流中的合法结构，
+ * 并同步防范隐藏在压缩对象流中的恶意脚本。
+ */
+function extractInflatedPdfStreamText(buf: Buffer): string {
+  const MAX_SINGLE_INFLATED = 2 * 1024 * 1024;
+  const MAX_TOTAL_INFLATED = 8 * 1024 * 1024;
+  const latin = buf.toString('latin1');
+  const chunks: string[] = [];
+  let totalBytes = 0;
+
+  const streamRe = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+  let m: RegExpExecArray | null;
+  while ((m = streamRe.exec(latin)) !== null) {
+    if (totalBytes >= MAX_TOTAL_INFLATED) break;
+    const raw = m[1];
+    if (!raw || raw.length > MAX_SINGLE_INFLATED) continue;
+    try {
+      const inflated = inflateSync(Buffer.from(raw, 'latin1'), {
+        maxOutputLength: MAX_SINGLE_INFLATED,
+      });
+      totalBytes += inflated.length;
+      const chunk = inflated.toString('latin1');
+      if (
+        /\/Type\s*\/Page\b|\/Count\s+\d+|\/(?:JavaScript|JS|Launch)\b/i.test(chunk)
+      ) {
+        chunks.push(chunk);
+      }
+    } catch {
+      // 非 FlateDecode 流或二进制图像流，跳过
+    }
+  }
+  return chunks.join('\n');
+}
+
 export function inspectPdfBuffer(buf: Buffer): {
   valid: boolean;
   pageCount: number;
@@ -84,8 +121,13 @@ export function inspectPdfBuffer(buf: Buffer): {
   if (!text.includes('%%EOF') && !text.includes('endobj')) {
     return { valid: false, pageCount: 0, errorMessage: 'PDF 结构不完整（缺少结束标记）' };
   }
+
+  // 解压 /ObjStm 等 FlateDecode 流，既能准确统计 PDF 1.5+ 对象流页数，也防止脚本隐藏在压缩流中绕过校验
+  const inflatedText = /\/ObjStm\b/.test(text) ? extractInflatedPdfStreamText(buf) : '';
+  const combinedText = inflatedText ? `${text}\n${inflatedText}` : text;
+
   // 拦截明显恶意脚本动作
-  if (/\/(JavaScript|JS|Launch)\b/i.test(text)) {
+  if (/\/(JavaScript|JS|Launch)\b/i.test(combinedText)) {
     return {
       valid: false,
       pageCount: 0,
@@ -93,14 +135,24 @@ export function inspectPdfBuffer(buf: Buffer): {
     };
   }
 
-  // 估算页数：优先匹配 /Type /Page（非 /Pages），兼容 /Count N
-  const pageMatches = text.match(/\/Type\s*\/Page\b(?!s)/g);
+  // 估算页数：优先匹配 /Type /Page（非 /Pages），兼容 /Count N（覆盖明文与解压后的 /ObjStm）
+  const pageMatches = combinedText.match(/\/Type\s*\/Page\b(?!s)/g);
   let pageCount = pageMatches ? pageMatches.length : 0;
   if (pageCount === 0) {
-    const countMatch = text.match(/\/Type\s*\/Pages[\s\S]{0,200}?\/Count\s+(\d+)/);
+    const countMatch = combinedText.match(/\/Type\s*\/Pages[\s\S]{0,200}?\/Count\s+(\d+)/);
     if (countMatch?.[1]) {
       pageCount = Number.parseInt(countMatch[1], 10);
     }
+  }
+  // 兜底：部分 PDF 1.5+ 使用交叉引用流 + 对象流（/ObjStm + /Root|/Catalog）且采用非 Flate 过滤器时，
+  // 只要结构头尾完整即保守按 1 页放行，由下游 PDF.js 完成精确解析
+  if (
+    pageCount <= 0 &&
+    /\/ObjStm\b/.test(text) &&
+    /\/(Root|Catalog)\b/.test(text) &&
+    text.includes('%%EOF')
+  ) {
+    pageCount = 1;
   }
   if (pageCount <= 0) {
     return {
