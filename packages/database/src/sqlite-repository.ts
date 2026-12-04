@@ -57,6 +57,8 @@ import {
   LEARNING_GOVERNANCE_SQL,
   ORCHESTRATION_RUNS_MIGRATION_ID,
   ORCHESTRATION_RUNS_SQL,
+  PUBLIC_FILE_TOKENS_MIGRATION_ID,
+  PUBLIC_FILE_TOKENS_SQL,
   SECURITY_RBAC_AUDIT_MIGRATION_ID,
   SECURITY_RBAC_AUDIT_SQL,
 } from './migrations.js';
@@ -71,6 +73,7 @@ import {
 import type {
   ConfirmationTokenRecord,
   OrganizationRecord,
+  PublicFileTokenRecord,
   ReimbursementRepository,
 } from './types.js';
 
@@ -116,6 +119,7 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
     this.db.exec(ORCHESTRATION_RUNS_SQL);
     this.db.exec(LEARNING_GOVERNANCE_SQL);
     this.db.exec(ASYNC_JOBS_SQL);
+    this.db.exec(PUBLIC_FILE_TOKENS_SQL);
 
     const ensureColumn = (table: string, col: string, defSql: string) => {
       const cols = this.db
@@ -174,6 +178,7 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
     recordMigration.run(ORCHESTRATION_RUNS_MIGRATION_ID, appliedAt);
     recordMigration.run(LEARNING_GOVERNANCE_MIGRATION_ID, appliedAt);
     recordMigration.run(ASYNC_JOBS_MIGRATION_ID, appliedAt);
+    recordMigration.run(PUBLIC_FILE_TOKENS_MIGRATION_ID, appliedAt);
   }
 
   seedMockDefaults(): void {
@@ -2867,6 +2872,108 @@ export class SqliteReimbursementRepository implements ReimbursementRepository {
       )
       .get(environment) as { cnt?: number } | undefined;
     return Number(row?.cnt ?? 0);
+  }
+
+  // ===== 007：持久化公网原件访问令牌 =====
+
+  private mapPublicFileToken(r: Record<string, unknown>): PublicFileTokenRecord {
+    return {
+      token: String(r.token),
+      storageKey: String(r.storage_key),
+      fileName: String(r.file_name),
+      mimeType: String(r.mime_type),
+      expiresAt: String(r.expires_at),
+      remainingUses:
+        r.remaining_uses !== null && r.remaining_uses !== undefined
+          ? Number(r.remaining_uses)
+          : null,
+      createdAt: String(r.created_at),
+    };
+  }
+
+  upsertPublicFileToken(record: PublicFileTokenRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO public_file_tokens (
+           token, storage_key, file_name, mime_type, expires_at, remaining_uses, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(token) DO UPDATE SET
+           storage_key = excluded.storage_key,
+           file_name = excluded.file_name,
+           mime_type = excluded.mime_type,
+           expires_at = excluded.expires_at,
+           remaining_uses = excluded.remaining_uses`
+      )
+      .run(
+        record.token,
+        record.storageKey,
+        record.fileName,
+        record.mimeType,
+        record.expiresAt,
+        record.remainingUses,
+        record.createdAt
+      );
+  }
+
+  getPublicFileToken(token: string): PublicFileTokenRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM public_file_tokens WHERE token = ?')
+      .get(token) as Record<string, unknown> | undefined;
+    return row ? this.mapPublicFileToken(row) : null;
+  }
+
+  findReusablePublicFileToken(
+    storageKey: string,
+    minExpiresAtIso: string
+  ): PublicFileTokenRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM public_file_tokens
+         WHERE storage_key = ?
+           AND expires_at >= ?
+           AND remaining_uses IS NULL
+         ORDER BY expires_at DESC
+         LIMIT 1`
+      )
+      .get(storageKey, minExpiresAtIso) as Record<string, unknown> | undefined;
+    return row ? this.mapPublicFileToken(row) : null;
+  }
+
+  consumePublicFileToken(token: string): PublicFileTokenRecord | null {
+    const row = this.getPublicFileToken(token);
+    if (!row) return null;
+    const now = Date.now();
+    const expMs = Date.parse(row.expiresAt);
+    if (!Number.isFinite(expMs) || expMs <= now) {
+      this.db.prepare('DELETE FROM public_file_tokens WHERE token = ?').run(token);
+      return null;
+    }
+    if (row.remainingUses === null) {
+      return row;
+    }
+    if (row.remainingUses <= 0) {
+      this.db.prepare('DELETE FROM public_file_tokens WHERE token = ?').run(token);
+      return null;
+    }
+    const nextUses = row.remainingUses - 1;
+    if (nextUses <= 0) {
+      this.db.prepare('DELETE FROM public_file_tokens WHERE token = ?').run(token);
+    } else {
+      this.db
+        .prepare('UPDATE public_file_tokens SET remaining_uses = ? WHERE token = ?')
+        .run(nextUses, token);
+    }
+    return { ...row, remainingUses: nextUses };
+  }
+
+  purgeExpiredPublicFileTokens(): number {
+    const res = this.db
+      .prepare(
+        `DELETE FROM public_file_tokens
+         WHERE expires_at <= ? OR (remaining_uses IS NOT NULL AND remaining_uses <= 0)`
+      )
+      .run(nowIso());
+    return Number(res.changes ?? 0);
   }
 
   private mapTaskStep(r: Record<string, unknown>): TaskStepRecord {

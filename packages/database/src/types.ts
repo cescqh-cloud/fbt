@@ -301,4 +301,24 @@ export interface ReimbursementRepository extends AsyncJobStore {
     employeeId: string;
     sinceIso: string;
   }): { callCount: number; totalTokens: number };
+
+  // 持久化公网原件访问令牌（供分贝通异步归档及财务审批人长期查看原件）
+  upsertPublicFileToken(record: PublicFileTokenRecord): void;
+  getPublicFileToken(token: string): PublicFileTokenRecord | null;
+  findReusablePublicFileToken(
+    storageKey: string,
+    minExpiresAtIso: string
+  ): PublicFileTokenRecord | null;
+  consumePublicFileToken(token: string): PublicFileTokenRecord | null;
+  purgeExpiredPublicFileTokens(): number;
+}
+
+export interface PublicFileTokenRecord {
+  token: string;
+  storageKey: string;
+  fileName: string;
+  mimeType: string;
+  expiresAt: string;
+  remainingUses: number | null;
+  createdAt: string;
 }

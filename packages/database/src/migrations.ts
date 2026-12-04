@@ -492,3 +492,22 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_async_jobs_active_dedupe
   ON async_jobs(tenant_id, environment, dedupe_key)
   WHERE dedupe_key IS NOT NULL AND state IN ('pending', 'running', 'retry_wait', 'reconcile_required');
 `;
+
+export const PUBLIC_FILE_TOKENS_MIGRATION_ID = '007_persistent_public_file_tokens';
+
+export const PUBLIC_FILE_TOKENS_SQL = `
+-- 持久化公网文件令牌表：适配分贝通 ocr_sync (source_type=1) 长期保存 image_url 供异步归档与财务审批人预览，
+-- 服务重启/热更新不丢失，采用 256-bit 不可预测随机令牌保障安全。
+CREATE TABLE IF NOT EXISTS public_file_tokens (
+  token TEXT PRIMARY KEY,
+  storage_key TEXT NOT NULL,
+  file_name TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  remaining_uses INTEGER,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_public_file_tokens_storage_key
+  ON public_file_tokens(storage_key, expires_at DESC);
+`;

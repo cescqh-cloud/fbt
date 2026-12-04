@@ -270,12 +270,22 @@ export class ReimbursementService {
     };
   }
 
+  private resolveDefaultPublicFileTtlMs(): number {
+    const rawDays = Number(process.env.PUBLIC_FILE_TOKEN_TTL_DAYS ?? '365');
+    const days = Number.isFinite(rawDays) && rawDays >= 1 ? Math.min(rawDays, 3650) : 365;
+    return Math.round(days * 24 * 60 * 60 * 1000);
+  }
+
   /**
-   * 为分贝通 ocr_sync (source_type=1) 签发一次性短时公开下载链接（默认 5 分钟过期、最多下载 15 次即销毁，
-   * 兼容分贝通 OCR 识别 + 国税验真 + 票夹归档连续多次 GET 拉取）。
-   * 仅当服务端显式配置了 PUBLIC_FILE_BASE_URL 时返回，绝不暴露其他任何本地路径或非授权文件。
+   * 为分贝通 ocr_sync (source_type=1) 签发持久化公网下载链接（默认 365 天有效、不限访问次数、SQLite 持久化不因服务重启失效，
+   * 兼容分贝通 OCR 识别 + 延迟异步归档 + 财务审批人在分贝通内长期点击预览发票原件）。
+   * 采用 256-bit 密码学不可预测随机令牌，仅暴露明确签发的单份原件，绝不暴露其他任何本地路径。
    */
-  issueEphemeralFileUrl(file: InvoiceFileRecord, ttlMs = 300_000): string | null {
+  issueEphemeralFileUrl(
+    file: InvoiceFileRecord,
+    ttlMs?: number,
+    maxUses: number | null = null
+  ): string | null {
     return this.issueEphemeralStorageUrl(
       {
         storageKey: file.storageKey,
@@ -283,38 +293,55 @@ export class ReimbursementService {
         mimeType: file.detectedMimeType || 'application/octet-stream',
       },
       ttlMs,
-      'invoice'
+      'invoice',
+      maxUses
     );
   }
 
   /**
-   * 为本地隔离存储中的任意已校验附件（发票原件或佐证材料）签发一次性短时公网下载链接。
+   * 为本地隔离存储中的任意已校验附件（发票原件或佐证材料）签发持久化公网下载链接。
    */
   issueEphemeralStorageUrl(
     file: { storageKey: string; originalName: string; mimeType: string },
-    ttlMs = 300_000,
-    prefix: 'invoice' | 'attachment' = 'attachment'
+    ttlMs?: number,
+    prefix: 'invoice' | 'attachment' = 'attachment',
+    maxUses: number | null = null
   ): string | null {
     const base = this.options.publicFileBaseUrl?.trim().replace(/\/+$/, '');
     if (!base) return null;
 
-    // 顺手清理过期 token
+    const effectiveTtlMs = ttlMs ?? this.resolveDefaultPublicFileTtlMs();
     const now = Date.now();
+    const extMatch = /\.([a-z0-9]{2,5})$/i.exec(file.originalName);
+    const safeSuffixName = extMatch ? `${prefix}.${extMatch[1]!.toLowerCase()}` : `${prefix}.pdf`;
+
+    // 顺手清理过期令牌
     for (const [k, v] of this.ephemeralFileTokens.entries()) {
       if (v.expiresAtMs <= now || v.remainingUses <= 0) {
         this.ephemeralFileTokens.delete(k);
       }
     }
+    this.repo.purgeExpiredPublicFileTokens();
+
+    // 不限次持久链接优先复用同一原件的已有长期有效令牌，避免重复推单产生冗余记录
+    if (maxUses === null) {
+      const minReusableIso = new Date(now + Math.min(effectiveTtlMs / 2, 30 * 24 * 60 * 60 * 1000)).toISOString();
+      const existing = this.repo.findReusablePublicFileToken(file.storageKey, minReusableIso);
+      if (existing) {
+        return `${base}/api/public/temp-files/${existing.token}/${safeSuffixName}`;
+      }
+    }
 
     const token = randomBytes(32).toString('hex');
-    const extMatch = /\.([a-z0-9]{2,5})$/i.exec(file.originalName);
-    const safeSuffixName = extMatch ? `${prefix}.${extMatch[1]!.toLowerCase()}` : `${prefix}.pdf`;
-    this.ephemeralFileTokens.set(token, {
+    const mimeType = file.mimeType || 'application/octet-stream';
+    this.repo.upsertPublicFileToken({
+      token,
       storageKey: file.storageKey,
       fileName: file.originalName,
-      mimeType: file.mimeType || 'application/octet-stream',
-      expiresAtMs: now + ttlMs,
-      remainingUses: 15,
+      mimeType,
+      expiresAt: new Date(now + effectiveTtlMs).toISOString(),
+      remainingUses: maxUses,
+      createdAt: new Date(now).toISOString(),
     });
     return `${base}/api/public/temp-files/${token}/${safeSuffixName}`;
   }
@@ -652,7 +679,7 @@ export class ReimbursementService {
   }
 
   /**
-   * 消费一次性短时下载令牌并返回原件字节流（供分贝通服务端拉取发票原件）。
+   * 校验公网原件访问令牌并返回原件字节流（优先读 SQLite 持久化令牌，兼容服务重启与分贝通审批人长期预览）。
    */
   consumeEphemeralFile(token: string): {
     fileName: string;
@@ -661,6 +688,15 @@ export class ReimbursementService {
   } {
     if (!/^[0-9a-f]{64}$/i.test(token)) {
       throw new AppError('NOT_FOUND', '临时文件链接无效或已过期');
+    }
+    const persisted = this.repo.consumePublicFileToken(token);
+    if (persisted) {
+      const buffer = this.storage.readFile(persisted.storageKey);
+      return {
+        fileName: persisted.fileName,
+        mimeType: persisted.mimeType,
+        buffer,
+      };
     }
     const entry = this.ephemeralFileTokens.get(token);
     if (!entry || entry.expiresAtMs <= Date.now() || entry.remainingUses <= 0) {

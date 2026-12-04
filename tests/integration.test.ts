@@ -1303,15 +1303,21 @@ describe('集团 AI 智能报销助手 M0 + M1 全链路集成测试 (T01 - T16)
         /^https:\/\/reimb-test\.example\.com\/api\/public\/temp-files\/[0-9a-f]{64}\/invoice\.pdf$/
       );
 
-      // 验证该一次性临时链接可下载 15 次（兼容分贝通 OCR 识别 + 税局验真 + OSS 归档连续多次 GET 拉取），第 16 次自动 404 销毁
+      // 验证该持久化公网原件链接支持分贝通后台归档与财务审批人多次长期查看（20 次均 200 且持久化落库），随机伪造令牌返回 404
       const tempPath = capturedImageUrl.replace('https://reimb-test.example.com', '');
-      for (let i = 0; i < 15; i += 1) {
+      const tokenMatch = tempPath.match(/\/api\/public\/temp-files\/([0-9a-f]{64})\//);
+      expect(tokenMatch?.[1]).toBeTruthy();
+      expect(runtime.repo.getPublicFileToken(tokenMatch![1]!)).not.toBeNull();
+      for (let i = 0; i < 20; i += 1) {
         const dl = await runtime.app.inject({ method: 'GET', url: tempPath });
         expect(dl.statusCode).toBe(200);
         expect(dl.headers['content-type']).toContain('application/pdf');
       }
-      const dlExpired = await runtime.app.inject({ method: 'GET', url: tempPath });
-      expect(dlExpired.statusCode).toBe(404);
+      const dlInvalid = await runtime.app.inject({
+        method: 'GET',
+        url: `/api/public/temp-files/${'0'.repeat(64)}/invoice.pdf`,
+      });
+      expect(dlInvalid.statusCode).toBe(404);
 
       // 场景 B：未配置 PUBLIC_FILE_BASE_URL 且 ocr_sync 返回 413 -> 自动降级并继续创建待报销费用单
       let capturedCostOn413: Record<string, unknown> | null = null;
